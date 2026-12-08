@@ -28,7 +28,7 @@
     "devops"
   ],
   "bin": {
-    "agy-sshtool": "./bin/cli.mjs"
+    "agy-sshtool": "bin/cli.mjs"
   },
   "files": [
     "bin/",
