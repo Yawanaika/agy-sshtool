@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="termGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="28" y1="40" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="shieldGrad" x1="76" y1="68" x2="112" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <!-- Background rounded badge with ~10% outer margin -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#termGrad)" stroke="#334155" stroke-width="2.5"/>
+  <!-- Window dots -->
+  <circle cx="32" cy="30" r="3.5" fill="#F87171"/>
+  <circle cx="44" cy="30" r="3.5" fill="#FBBF24"/>
+  <circle cx="56" cy="30" r="3.5" fill="#34D399"/>
+  <!-- Terminal chevron & cursor -->
+  <path d="M32 54l18 14-18 14" stroke="url(#accentGrad)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="56" y1="82" x2="72" y2="82" stroke="#E2E8F0" stroke-width="7" stroke-linecap="round"/>
+  <!-- Security shield overlay -->
+  <path d="M92 66l17 6.5v13.5c0 11.2-7.4 20.8-17 24-9.6-3.2-17-12.8-17-24V72.5L92 66z" fill="url(#shieldGrad)" stroke="#FFFFFF" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M84.5 87.5l5 5 10.5-11" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
