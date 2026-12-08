@@ -89,6 +89,8 @@ export const HostsPanel: React.FC<Props> = ({
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
   const [form, setForm] = useState<HostFormState | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Import ~/.ssh/config dialog
   const [importOpen, setImportOpen] = useState(false);
@@ -213,15 +215,26 @@ export const HostsPanel: React.FC<Props> = ({
     }
   };
 
-  const handleDelete = async (alias: string) => {
-    if (!window.confirm(`${t.hosts.deleteConfirm} "${alias}"?`)) return;
-    const res = await bridge.callTool('app_hosts', { op: 'delete', alias });
-    if (!res.ok) {
-      onNotify(res.error ?? 'Delete failed', 'error');
-      return;
+  const handleDelete = (alias: string) => {
+    setPendingDelete(alias);
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    const alias = pendingDelete;
+    setDeleting(true);
+    try {
+      const res = await bridge.callTool('app_hosts', { op: 'delete', alias });
+      if (!res.ok) {
+        onNotify(res.error ?? 'Delete failed', 'error');
+        return;
+      }
+      setPendingDelete(null);
+      await onRefresh();
+      onNotify(`${t.common.delete}: ${alias}`, 'success');
+    } finally {
+      setDeleting(false);
     }
-    await onRefresh();
-    onNotify(`${t.common.delete}: ${alias}`, 'success');
   };
 
   const handleTest = async (alias: string) => {
@@ -784,6 +797,31 @@ export const HostsPanel: React.FC<Props> = ({
             <div className="modal-footer">
               <button className="btn" onClick={() => setBackupOpen(false)}>
                 {t.common.close}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Host Confirmation Modal */}
+      {pendingDelete && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: 'min(400px, 100%)' }}>
+            <div className="modal-header">
+              <span>{t.hosts.deleteConfirm}</span>
+              <button className="btn btn-sm btn-icon" onClick={() => setPendingDelete(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <p style={{ margin: '4px 0 0' }}>
+              {t.hosts.deleteConfirm} <strong className="mono">{pendingDelete}</strong>?
+            </p>
+            <div className="modal-footer">
+              <button className="btn" disabled={deleting} onClick={() => setPendingDelete(null)}>
+                {t.common.cancel}
+              </button>
+              <button className="btn btn-danger" disabled={deleting} onClick={() => void confirmDelete()}>
+                {t.common.delete}
               </button>
             </div>
           </div>

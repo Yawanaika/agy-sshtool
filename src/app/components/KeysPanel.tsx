@@ -36,6 +36,8 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
   const t = useT(lang);
   const [form, setForm] = useState<KeyFormState | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<SshKeySummary | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const handleSave = async () => {
     if (!form) return;
@@ -70,19 +72,25 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
     }
   };
 
-  const handleDelete = async (k: SshKeySummary) => {
-    const warn =
-      k.usedBy.length > 0
-        ? ` (${t.keys.usedBy}: ${k.usedBy.join(', ')})`
-        : '';
-    if (!window.confirm(`${t.common.delete} "${k.name}"${warn}?`)) return;
-    const res = await bridge.callTool('app_keys', { op: 'delete', id: k.id });
-    if (!res.ok) {
-      onNotify(res.error ?? 'Delete failed', 'error');
-      return;
+  const handleDelete = (k: SshKeySummary) => {
+    setPendingDelete(k);
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    try {
+      const res = await bridge.callTool('app_keys', { op: 'delete', id: pendingDelete.id });
+      if (!res.ok) {
+        onNotify(res.error ?? 'Delete failed', 'error');
+        return;
+      }
+      setPendingDelete(null);
+      await onRefresh();
+      onNotify(t.common.delete, 'success');
+    } finally {
+      setDeleting(false);
     }
-    await onRefresh();
-    onNotify(t.common.delete, 'success');
   };
 
   return (
@@ -229,6 +237,35 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
               </button>
               <button className="btn btn-primary" disabled={saving} onClick={() => void handleSave()}>
                 {t.common.save}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDelete && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: 'min(420px, 100%)' }}>
+            <div className="modal-header">
+              <span>{t.common.delete}</span>
+              <button className="btn btn-sm btn-icon" onClick={() => setPendingDelete(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <p style={{ margin: '4px 0 0' }}>
+              {t.common.delete} <strong>{pendingDelete.name}</strong>?
+            </p>
+            {pendingDelete.usedBy.length > 0 && (
+              <p className="muted" style={{ margin: '6px 0 0' }}>
+                {t.keys.usedBy}: <span className="mono">{pendingDelete.usedBy.join(', ')}</span>
+              </p>
+            )}
+            <div className="modal-footer">
+              <button className="btn" disabled={deleting} onClick={() => setPendingDelete(null)}>
+                {t.common.cancel}
+              </button>
+              <button className="btn btn-danger" disabled={deleting} onClick={() => void confirmDelete()}>
+                {t.common.delete}
               </button>
             </div>
           </div>

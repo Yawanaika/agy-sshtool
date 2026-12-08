@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
@@ -51,6 +52,9 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
   const [localUploadPath, setLocalUploadPath] = useState('');
   const [recursiveUpload, setRecursiveUpload] = useState(false);
   const [busyTransfer, setBusyTransfer] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<RemoteDirEntry | null>(null);
+  const [promptDialog, setPromptDialog] = useState<{ mode: 'mkdir' | 'save_local'; remoteFull?: string; value: string } | null>(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -163,52 +167,74 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
     }
   };
 
-  const handleSaveLocal = async (name: string) => {
+  const handleSaveLocal = (name: string) => {
     const full = joinPosix(remotePath, name);
-    const localDst = window.prompt(`${t.transfer.downloadLocal} (${full}):`);
-    if (!localDst?.trim()) return;
-    const res = await bridge.callTool<{ bytes: number }>('app_sftp', {
-      op: 'download_local',
-      alias,
-      remote_path: full,
-      local_path: localDst.trim(),
-    });
-    if (!res.ok || !res.data) {
-      onNotify(res.error ?? 'Save failed', 'error');
-      return;
-    }
-    onNotify(`Saved ${formatBytes(res.data.bytes)} to ${localDst.trim()}`, 'success');
+    setPromptDialog({ mode: 'save_local', remoteFull: full, value: '' });
   };
 
-  const handleMkdir = async () => {
-    const name = window.prompt(`${t.transfer.mkdir} (${remotePath}):`);
-    if (!name?.trim()) return;
-    const res = await bridge.callTool('app_sftp', {
-      op: 'mkdir',
-      alias,
-      remote_path: joinPosix(remotePath, name.trim()),
-    });
-    if (!res.ok) {
-      onNotify(res.error ?? 'mkdir failed', 'error');
-      return;
-    }
-    await loadDir(alias, remotePath);
+  const handleMkdir = () => {
+    setPromptDialog({ mode: 'mkdir', value: '' });
   };
 
-  const handleDelete = async (entry: RemoteDirEntry) => {
-    const full = joinPosix(remotePath, entry.name);
-    if (!window.confirm(`${t.common.delete} ${full}?`)) return;
-    const res = await bridge.callTool('app_sftp', {
-      op: 'remove',
-      alias,
-      remote_path: full,
-      is_dir: entry.type === 'dir',
-    });
-    if (!res.ok) {
-      onNotify(res.error ?? 'Remove failed', 'error');
-      return;
+  const submitPromptDialog = async () => {
+    if (!promptDialog || !promptDialog.value.trim()) return;
+    setDialogBusy(true);
+    try {
+      if (promptDialog.mode === 'mkdir') {
+        const res = await bridge.callTool('app_sftp', {
+          op: 'mkdir',
+          alias,
+          remote_path: joinPosix(remotePath, promptDialog.value.trim()),
+        });
+        if (!res.ok) {
+          onNotify(res.error ?? 'mkdir failed', 'error');
+          return;
+        }
+        setPromptDialog(null);
+        await loadDir(alias, remotePath);
+      } else if (promptDialog.mode === 'save_local' && promptDialog.remoteFull) {
+        const res = await bridge.callTool<{ bytes: number }>('app_sftp', {
+          op: 'download_local',
+          alias,
+          remote_path: promptDialog.remoteFull,
+          local_path: promptDialog.value.trim(),
+        });
+        if (!res.ok || !res.data) {
+          onNotify(res.error ?? 'Save failed', 'error');
+          return;
+        }
+        onNotify(`Saved ${formatBytes(res.data.bytes)} to ${promptDialog.value.trim()}`, 'success');
+        setPromptDialog(null);
+      }
+    } finally {
+      setDialogBusy(false);
     }
-    await loadDir(alias, remotePath);
+  };
+
+  const handleDelete = (entry: RemoteDirEntry) => {
+    setPendingDelete(entry);
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    const full = joinPosix(remotePath, pendingDelete.name);
+    setDialogBusy(true);
+    try {
+      const res = await bridge.callTool('app_sftp', {
+        op: 'remove',
+        alias,
+        remote_path: full,
+        is_dir: pendingDelete.type === 'dir',
+      });
+      if (!res.ok) {
+        onNotify(res.error ?? 'Remove failed', 'error');
+        return;
+      }
+      setPendingDelete(null);
+      await loadDir(alias, remotePath);
+    } finally {
+      setDialogBusy(false);
+    }
   };
 
   const handleAttachRef = async (name?: string) => {
@@ -380,6 +406,70 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
             ))}
           </tbody>
         </table>
+      )}
+
+      {promptDialog && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: 'min(440px, 100%)' }}>
+            <div className="modal-header">
+              <span>{promptDialog.mode === 'mkdir' ? t.transfer.mkdir : t.transfer.downloadLocal}</span>
+              <button className="btn btn-sm btn-icon" onClick={() => setPromptDialog(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="form-field">
+              <label className="form-label mono">
+                {promptDialog.mode === 'mkdir' ? remotePath : promptDialog.remoteFull}
+              </label>
+              <input
+                className="input mono"
+                autoFocus
+                placeholder={promptDialog.mode === 'mkdir' ? 'new-folder' : t.transfer.localPath}
+                value={promptDialog.value}
+                onChange={(e) => setPromptDialog({ ...promptDialog, value: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void submitPromptDialog();
+                }}
+              />
+            </div>
+            <div className="modal-footer">
+              <button className="btn" disabled={dialogBusy} onClick={() => setPromptDialog(null)}>
+                {t.common.cancel}
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={dialogBusy || !promptDialog.value.trim()}
+                onClick={() => void submitPromptDialog()}
+              >
+                {t.common.confirm}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDelete && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: 'min(420px, 100%)' }}>
+            <div className="modal-header">
+              <span>{t.common.delete}</span>
+              <button className="btn btn-sm btn-icon" onClick={() => setPendingDelete(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <p style={{ margin: '4px 0 0' }}>
+              {t.common.delete} <strong className="mono">{joinPosix(remotePath, pendingDelete.name)}</strong>?
+            </p>
+            <div className="modal-footer">
+              <button className="btn" disabled={dialogBusy} onClick={() => setPendingDelete(null)}>
+                {t.common.cancel}
+              </button>
+              <button className="btn btn-danger" disabled={dialogBusy} onClick={() => void confirmDelete()}>
+                {t.common.delete}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

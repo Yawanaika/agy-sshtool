@@ -1,7 +1,7 @@
 {
   "name": "agy-sshtool",
   "displayName": "AGY SSH Tool",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Remote Linux operations & interactive SSH console for Antigravity: persistent connection pool, ProxyJump/ProxyCommand/agent forwarding, multi-tab xterm.js terminal over MCP, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, danger confirmation, and audit logs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

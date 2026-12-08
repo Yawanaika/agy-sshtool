@@ -36,7 +36,7 @@ class SshToolBridge {
     }
     if (!this.connecting) {
       this.connecting = (async () => {
-        const app = new App({ name: 'AGY SSH Tool', version: '1.0.0' }, {});
+        const app = new App({ name: 'AGY SSH Tool', version: '1.0.1' }, {});
         // Register handlers BEFORE connect() so initial tool results are never missed.
         app.ontoolresult = (result) => {
           const sc = (result as { structuredContent?: unknown })?.structuredContent;
