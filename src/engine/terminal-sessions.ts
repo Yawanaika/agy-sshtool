@@ -31,6 +31,8 @@ interface HostedMcpTerminal {
   createdAt: number;
   lastActivityAt: number;
   state: 'connecting' | 'ready' | 'exited';
+  cols: number;
+  rows: number;
   shell?: ShellSession;
   decoder: StringDecoder;
   chunks: ChunkRecord[];
@@ -94,12 +96,16 @@ export class McpTerminalRegistry {
 
   async open(alias: string, cols = 100, rows = 28): Promise<TerminalSessionInfo> {
     const now = Date.now();
+    const safeCols = clampDim(cols, 20, 400, 100);
+    const safeRows = clampDim(rows, 4, 200, 28);
     const session: HostedMcpTerminal = {
       id: 'term_' + randomBytes(6).toString('hex'),
       alias,
       createdAt: now,
       lastActivityAt: now,
       state: 'connecting',
+      cols: safeCols,
+      rows: safeRows,
       decoder: new StringDecoder('utf8'),
       chunks: [],
       bufferBytes: 0,
@@ -109,9 +115,6 @@ export class McpTerminalRegistry {
     };
     this.sessions.set(session.id, session);
     this.touchIdle(session);
-
-    const safeCols = clampDim(cols, 10, 400, 100);
-    const safeRows = clampDim(rows, 4, 200, 28);
 
     // Launch asynchronously so keyboard-interactive challenges can be answered via MCP tool calls
     void this.deps
@@ -125,6 +128,9 @@ export class McpTerminalRegistry {
         session.state = 'ready';
         session.pendingAuth = undefined;
         session.pendingAuthFinish = undefined;
+        if (session.cols !== safeCols || session.rows !== safeRows) {
+          shell.resize(session.cols, session.rows);
+        }
         shell.onData = (data: Buffer) => {
           const text = session.decoder.write(data);
           if (text !== '') this.pushChunk(session, text);
@@ -148,8 +154,15 @@ export class McpTerminalRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
     this.touchIdle(session);
-    if (cols !== undefined && rows !== undefined && session.state === 'ready') {
-      session.shell?.resize(clampDim(cols, 10, 400, 100), clampDim(rows, 4, 200, 28));
+    if (cols !== undefined && rows !== undefined && session.state !== 'exited') {
+      const nextCols = clampDim(cols, 20, 400, session.cols);
+      const nextRows = clampDim(rows, 4, 200, session.rows);
+      const changed = nextCols !== session.cols || nextRows !== session.rows;
+      session.cols = nextCols;
+      session.rows = nextRows;
+      if (session.state === 'ready' && session.shell && changed) {
+        session.shell.resize(nextCols, nextRows);
+      }
     }
     return this.buildPollResult(session, 0);
   }
@@ -164,9 +177,16 @@ export class McpTerminalRegistry {
 
   resize(sessionId: string, cols: number, rows: number): boolean {
     const session = this.sessions.get(sessionId);
-    if (!session || session.state !== 'ready' || !session.shell) return false;
+    if (!session || session.state === 'exited') return false;
     this.touchIdle(session);
-    session.shell.resize(clampDim(cols, 10, 400, 100), clampDim(rows, 4, 200, 28));
+    const nextCols = clampDim(cols, 20, 400, session.cols);
+    const nextRows = clampDim(rows, 4, 200, session.rows);
+    const changed = nextCols !== session.cols || nextRows !== session.rows;
+    session.cols = nextCols;
+    session.rows = nextRows;
+    if (session.state === 'ready' && session.shell && changed) {
+      session.shell.resize(nextCols, nextRows);
+    }
     return true;
   }
 

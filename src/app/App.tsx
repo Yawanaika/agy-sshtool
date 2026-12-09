@@ -181,6 +181,7 @@ export const App: React.FC = () => {
             hosts={state.hosts}
             initialSessions={state.terminals}
             fontFamily={state.uiState.terminalFontFamily}
+            isVisible={activeTab === 'terminal'}
             launchRequest={terminalLaunch}
             onNotify={notify}
           />

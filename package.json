@@ -1,6 +1,6 @@
 {
   "name": "agy-sshtool",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Dedicated Antigravity (AGY) SSH plugin: persistent ssh2 connection pool, MCP server & interactive MCP App UI with xterm.js terminal, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, managed keys, ~/.ssh/config import, danger confirmation, and audit log.",
   "type": "module",
   "license": "MIT",

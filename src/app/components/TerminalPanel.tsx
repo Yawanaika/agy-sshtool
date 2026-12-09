@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
-import { Terminal as XTerm } from '@xterm/xterm';
+import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
 import { Paperclip, Plus, X } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
@@ -11,8 +11,16 @@ interface Props {
   hosts: SshPanelHostSummary[];
   initialSessions: TerminalSessionInfo[];
   fontFamily: string;
+  isVisible: boolean;
   launchRequest?: { alias: string; seq: number } | null;
   onNotify: (msg: string, kind?: 'info' | 'success' | 'error') => void;
+}
+
+const DEFAULT_FONT_FAMILY = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+
+function resolveFontFamily(custom: string): string {
+  const trimmed = custom.trim();
+  return trimmed ? `${trimmed}, ${DEFAULT_FONT_FAMILY}` : DEFAULT_FONT_FAMILY;
 }
 
 export const TerminalPanel: React.FC<Props> = ({
@@ -20,6 +28,7 @@ export const TerminalPanel: React.FC<Props> = ({
   hosts,
   initialSessions,
   fontFamily,
+  isVisible,
   launchRequest,
   onNotify,
 }) => {
@@ -28,63 +37,109 @@ export const TerminalPanel: React.FC<Props> = ({
   const [activeId, setActiveId] = useState<string>(initialSessions[0]?.sessionId ?? '');
   const [selectedAlias, setSelectedAlias] = useState<string>(hosts[0]?.alias ?? '');
   const [opening, setOpening] = useState(false);
+  const [dims, setDims] = useState<{ cols: number; rows: number } | null>(null);
   const [authPrompt, setAuthPrompt] = useState<{ sessionId: string; prompt: TerminalAuthPrompt } | null>(null);
   const [authAnswers, setAuthAnswers] = useState<string[]>([]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const xtermRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const disposablesRef = useRef<IDisposable[]>([]);
   const activeIdRef = useRef<string>(activeId);
+  const isVisibleRef = useRef<boolean>(isVisible);
+  const fontFamilyRef = useRef<string>(fontFamily);
   const lastSeqRef = useRef<number>(0);
   const lastLaunchSeqRef = useRef<number>(0);
+  const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
+  const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fitRafRef = useRef<number | null>(null);
+  const inputQueueRef = useRef<{ sessionId: string; buf: string; flushing: boolean }>({
+    sessionId: '',
+    buf: '',
+    flushing: false,
+  });
 
   activeIdRef.current = activeId;
+  isVisibleRef.current = isVisible;
+  fontFamilyRef.current = fontFamily;
 
   useEffect(() => {
     if (!selectedAlias && hosts[0]) setSelectedAlias(hosts[0].alias);
   }, [hosts, selectedAlias]);
 
-  const openNewTerminal = async (alias: string) => {
-    if (!alias) return;
-    setOpening(true);
-    try {
-      const cols = xtermRef.current?.cols ?? 100;
-      const rows = xtermRef.current?.rows ?? 28;
-      const res = await bridge.callTool<TerminalSessionInfo>('app_terminal', {
-        op: 'open',
-        alias,
-        cols,
-        rows,
-      });
-      if (!res.ok || !res.data) {
-        onNotify(res.error ?? 'Failed to open terminal', 'error');
-        return;
+  // Merge server-rehydrated live terminal sessions after panel reopen
+  useEffect(() => {
+    if (initialSessions.length === 0) return;
+    setSessions((prev) => {
+      const byId = new Map(prev.map((s) => [s.sessionId, s]));
+      for (const s of initialSessions) {
+        if (!byId.has(s.sessionId)) byId.set(s.sessionId, s);
       }
-      const created = res.data;
-      setSessions((prev) => [...prev, created]);
-      setActiveId(created.sessionId);
+      return [...byId.values()];
+    });
+    setActiveId((cur) => cur || initialSessions[0]?.sessionId || '');
+  }, [initialSessions]);
+
+  const sendResize = useCallback((sessionId: string, cols: number, rows: number, force = false) => {
+    if (!sessionId || cols < 20 || rows < 4) return;
+    const last = lastSentSizeRef.current;
+    if (!force && last && last.sessionId === sessionId && last.cols === cols && last.rows === rows) {
+      return;
+    }
+    lastSentSizeRef.current = { sessionId, cols, rows };
+    void bridge.callTool('app_terminal', { op: 'resize', session_id: sessionId, cols, rows });
+  }, []);
+
+  const scheduleResize = useCallback(
+    (sessionId: string, cols: number, rows: number) => {
+      if (!sessionId) return;
+      if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = setTimeout(() => {
+        resizeTimerRef.current = null;
+        sendResize(sessionId, cols, rows);
+      }, 60);
+    },
+    [sendResize],
+  );
+
+  const flushInputQueue = useCallback(async () => {
+    const queue = inputQueueRef.current;
+    if (queue.flushing) return;
+    queue.flushing = true;
+    try {
+      while (queue.buf.length > 0) {
+        const sid = queue.sessionId;
+        const payload = queue.buf;
+        queue.buf = '';
+        if (!sid || sid !== activeIdRef.current) break;
+        await bridge.callTool('app_terminal', { op: 'write', session_id: sid, data: payload });
+      }
     } finally {
-      setOpening(false);
+      queue.flushing = false;
+      if (queue.buf.length > 0 && queue.sessionId === activeIdRef.current) {
+        void flushInputQueue();
+      }
     }
-  };
+  }, []);
 
-  useEffect(() => {
-    if (launchRequest && launchRequest.seq !== lastLaunchSeqRef.current) {
-      lastLaunchSeqRef.current = launchRequest.seq;
-      setSelectedAlias(launchRequest.alias);
-      void openNewTerminal(launchRequest.alias);
+  // Lazily create and open xterm ONLY once container has real visible pixel dimensions.
+  // Opening xterm inside a `display: none` ancestor corrupts cell metrics & FitAddon geometry.
+  const ensureTerm = useCallback((): { term: XTerm; fit: FitAddon } | null => {
+    if (xtermRef.current && fitRef.current) {
+      return { term: xtermRef.current, fit: fitRef.current };
     }
-  }, [launchRequest]);
-
-  // Mount single xterm instance and re-attach when activeId changes
-  useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || !isVisibleRef.current || el.clientWidth < 40 || el.clientHeight < 40) {
+      return null;
+    }
 
     const term = new XTerm({
+      convertEol: false,
       cursorBlink: true,
       fontSize: 13,
-      fontFamily: fontFamily.trim() || 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      lineHeight: 1.2,
+      macOptionIsMeta: true,
+      fontFamily: resolveFontFamily(fontFamilyRef.current),
       theme: {
         background: '#0d1117',
         foreground: '#e6edf3',
@@ -93,81 +148,190 @@ export const TerminalPanel: React.FC<Props> = ({
       },
       scrollback: 5000,
     });
+
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type === 'keydown' && ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
+        const text = term.getSelection();
+        if (text) void navigator.clipboard?.writeText(text).catch(() => {});
+        return false;
+      }
+      return true;
+    });
+
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
-    fit.fit();
-
-    xtermRef.current = term;
-    fitRef.current = fit;
-
-    // Input batching for smooth typing over MCP
-    let inputBuf = '';
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
-    const flushInput = () => {
-      flushTimer = null;
-      const sid = activeIdRef.current;
-      if (!sid || !inputBuf) return;
-      const payload = inputBuf;
-      inputBuf = '';
-      void bridge.callTool('app_terminal', { op: 'write', session_id: sid, data: payload });
-    };
 
     const dataDisposable = term.onData((data) => {
-      if (!activeIdRef.current) return;
-      inputBuf += data;
-      if (!flushTimer) {
-        flushTimer = setTimeout(flushInput, 16);
+      const sid = activeIdRef.current;
+      if (!sid) return;
+      const queue = inputQueueRef.current;
+      if (queue.sessionId !== sid) {
+        queue.sessionId = sid;
+        queue.buf = '';
       }
+      queue.buf += data;
+      void flushInputQueue();
     });
 
     const resizeDisposable = term.onResize(({ cols, rows }) => {
+      setDims((prev) => (prev && prev.cols === cols && prev.rows === rows ? prev : { cols, rows }));
+      const container = containerRef.current;
+      if (!isVisibleRef.current || !container || container.clientWidth < 40 || container.clientHeight < 40) {
+        return;
+      }
       const sid = activeIdRef.current;
-      if (!sid) return;
-      void bridge.callTool('app_terminal', { op: 'resize', session_id: sid, cols, rows });
+      if (sid) scheduleResize(sid, cols, rows);
     });
 
-    const observer = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        /* ignore hidden container */
-      }
-    });
-    observer.observe(el);
+    xtermRef.current = term;
+    fitRef.current = fit;
+    disposablesRef.current = [dataDisposable, resizeDisposable];
+    return { term, fit };
+  }, [flushInputQueue, scheduleResize]);
+
+  const fitNow = useCallback((): { cols: number; rows: number } | null => {
+    const el = containerRef.current;
+    if (!isVisibleRef.current || !el || el.clientWidth < 40 || el.clientHeight < 40) {
+      return null;
+    }
+    const inst = ensureTerm();
+    if (!inst) return null;
+    try {
+      inst.fit.fit();
+    } catch {
+      return null;
+    }
+    const { cols, rows } = inst.term;
+    if (cols < 20 || rows < 4) return null;
+    setDims((prev) => (prev && prev.cols === cols && prev.rows === rows ? prev : { cols, rows }));
+    return { cols, rows };
+  }, [ensureTerm]);
+
+  const waitForLayoutAndFit = useCallback(async (): Promise<{ cols: number; rows: number }> => {
+    for (let i = 0; i < 12; i += 1) {
+      const measured = fitNow();
+      if (measured) return measured;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    const fallback = xtermRef.current;
+    if (fallback && fallback.cols >= 20 && fallback.rows >= 4) {
+      return { cols: fallback.cols, rows: fallback.rows };
+    }
+    return { cols: 100, rows: 28 };
+  }, [fitNow]);
+
+  // Observe container & window resizes and dispose xterm on unmount
+  useEffect(() => {
+    const el = containerRef.current;
+    const triggerFit = () => {
+      if (fitRafRef.current !== null) cancelAnimationFrame(fitRafRef.current);
+      fitRafRef.current = requestAnimationFrame(() => {
+        fitRafRef.current = null;
+        const measured = fitNow();
+        if (measured && activeIdRef.current) {
+          scheduleResize(activeIdRef.current, measured.cols, measured.rows);
+        }
+      });
+    };
+
+    window.addEventListener('resize', triggerFit);
+    const observer =
+      el && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            triggerFit();
+          })
+        : null;
+    if (el && observer) observer.observe(el);
 
     return () => {
-      if (flushTimer) clearTimeout(flushTimer);
-      observer.disconnect();
-      dataDisposable.dispose();
-      resizeDisposable.dispose();
-      term.dispose();
+      if (fitRafRef.current !== null) cancelAnimationFrame(fitRafRef.current);
+      if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+      observer?.disconnect();
+      window.removeEventListener('resize', triggerFit);
+      for (const d of disposablesRef.current) d.dispose();
+      disposablesRef.current = [];
+      xtermRef.current?.dispose();
       xtermRef.current = null;
       fitRef.current = null;
     };
-  }, []);
+  }, [fitNow, scheduleResize]);
+
+  // Refit, sync PTY size, and focus whenever Terminal tab becomes visible or fonts finish loading
+  useEffect(() => {
+    if (!isVisible) return;
+    let cancelled = false;
+    const syncVisible = () => {
+      if (cancelled) return;
+      const measured = fitNow();
+      if (measured && activeIdRef.current) {
+        sendResize(activeIdRef.current, measured.cols, measured.rows, true);
+      }
+      xtermRef.current?.focus();
+    };
+    const raf1 = requestAnimationFrame(() => {
+      syncVisible();
+      requestAnimationFrame(syncVisible);
+    });
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(syncVisible);
+    }
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+    };
+  }, [isVisible, fitNow, sendResize]);
 
   // Apply live fontFamily changes without reconnecting
   useEffect(() => {
     if (!xtermRef.current) return;
-    xtermRef.current.options.fontFamily =
-      fontFamily.trim() || 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-    try {
-      fitRef.current?.fit();
-    } catch {
-      /* ignore */
+    xtermRef.current.options.fontFamily = resolveFontFamily(fontFamily);
+    const measured = fitNow();
+    if (measured && activeIdRef.current) {
+      sendResize(activeIdRef.current, measured.cols, measured.rows, true);
     }
-  }, [fontFamily]);
+  }, [fontFamily, fitNow, sendResize]);
+
+  const openNewTerminal = useCallback(
+    async (alias: string) => {
+      if (!alias) return;
+      setOpening(true);
+      try {
+        const { cols, rows } = await waitForLayoutAndFit();
+        const res = await bridge.callTool<TerminalSessionInfo>('app_terminal', {
+          op: 'open',
+          alias,
+          cols,
+          rows,
+        });
+        if (!res.ok || !res.data) {
+          onNotify(res.error ?? 'Failed to open terminal', 'error');
+          return;
+        }
+        const created = res.data;
+        lastSentSizeRef.current = { sessionId: created.sessionId, cols, rows };
+        setSessions((prev) => [...prev, created]);
+        setActiveId(created.sessionId);
+      } finally {
+        setOpening(false);
+      }
+    },
+    [onNotify, waitForLayoutAndFit],
+  );
+
+  useEffect(() => {
+    if (launchRequest && launchRequest.seq !== lastLaunchSeqRef.current) {
+      lastLaunchSeqRef.current = launchRequest.seq;
+      setSelectedAlias(launchRequest.alias);
+      void openNewTerminal(launchRequest.alias);
+    }
+  }, [launchRequest, openNewTerminal]);
 
   // Attach & long-poll loop for the active terminal tab
   useEffect(() => {
     if (!activeId) return;
     let cancelled = false;
-    const term = xtermRef.current;
-    if (term) {
-      term.reset();
-      term.focus();
-    }
+    let wasReady = false;
     lastSeqRef.current = 0;
 
     const applyPollResult = (res: TerminalPollResult) => {
@@ -176,6 +340,14 @@ export const TerminalPanel: React.FC<Props> = ({
         xtermRef.current?.write(ch.data);
       }
       lastSeqRef.current = res.lastSeq;
+      if (!wasReady && res.state === 'ready') {
+        wasReady = true;
+        const measured = fitNow();
+        if (measured) {
+          sendResize(res.sessionId, measured.cols, measured.rows, true);
+        }
+        xtermRef.current?.focus();
+      }
       setSessions((prev) =>
         prev.map((s) =>
           s.sessionId === res.sessionId
@@ -202,8 +374,16 @@ export const TerminalPanel: React.FC<Props> = ({
     };
 
     const runLoop = async () => {
-      const cols = xtermRef.current?.cols ?? 100;
-      const rows = xtermRef.current?.rows ?? 28;
+      const { cols, rows } = await waitForLayoutAndFit();
+      if (cancelled) return;
+
+      const term = xtermRef.current;
+      if (term) {
+        term.reset();
+        term.focus();
+      }
+
+      lastSentSizeRef.current = { sessionId: activeId, cols, rows };
       const attached = await bridge.callTool<TerminalPollResult>('app_terminal', {
         op: 'attach',
         session_id: activeId,
@@ -215,11 +395,13 @@ export const TerminalPanel: React.FC<Props> = ({
         xtermRef.current?.writeln(`\r\n\x1b[31m[${attached.error ?? 'Session ended'}]\x1b[0m`);
         return;
       }
+      wasReady = attached.data.state === 'ready';
       applyPollResult(attached.data);
 
+      let consecutiveErrors = 0;
       while (!cancelled) {
-        if (document.hidden) {
-          await new Promise((r) => setTimeout(r, 400));
+        if (document.hidden || !isVisibleRef.current) {
+          await new Promise((r) => setTimeout(r, 350));
           continue;
         }
         const poll = await bridge.callTool<TerminalPollResult>('app_terminal', {
@@ -230,8 +412,12 @@ export const TerminalPanel: React.FC<Props> = ({
         });
         if (cancelled) break;
         if (!poll.ok || !poll.data) {
-          break;
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 3) break;
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
         }
+        consecutiveErrors = 0;
         applyPollResult(poll.data);
         if (poll.data.state === 'exited') {
           const msg = poll.data.exitError
@@ -247,7 +433,7 @@ export const TerminalPanel: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, fitNow, sendResize, waitForLayoutAndFit]);
 
   const handleCloseTab = async (sessionId: string) => {
     const res = await bridge.callTool<{ closed: boolean }>('app_terminal', {
@@ -323,6 +509,11 @@ export const TerminalPanel: React.FC<Props> = ({
             <Paperclip size={13} /> {t.terminal.attachSnapshot}
           </button>
         )}
+        {dims && (
+          <span className="badge mono" style={{ marginLeft: 'auto' }}>
+            {dims.cols}×{dims.rows}
+          </span>
+        )}
       </div>
 
       {sessions.length > 0 && (
@@ -370,15 +561,13 @@ export const TerminalPanel: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="terminal-stage" style={{ display: sessions.length === 0 ? 'flex' : 'block', alignItems: 'center', justifyContent: 'center' }}>
+      <div className="terminal-stage" onClick={() => xtermRef.current?.focus()}>
+        <div ref={containerRef} className="terminal-canvas" />
         {sessions.length === 0 && (
-          <div style={{ color: '#9ca3af', maxWidth: 420, textAlign: 'center', padding: 24 }}>{t.terminal.noTabs}</div>
+          <div className="terminal-placeholder">
+            <div style={{ maxWidth: 420 }}>{t.terminal.noTabs}</div>
+          </div>
         )}
-        <div
-          ref={containerRef}
-          className="terminal-canvas"
-          style={{ display: sessions.length === 0 ? 'none' : 'block' }}
-        />
       </div>
 
       {authPrompt && (

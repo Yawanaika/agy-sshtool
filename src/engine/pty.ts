@@ -21,7 +21,9 @@ export async function openShell(
   if (entry === undefined) throw new Error(`alias '${alias}' not found — add it first`);
   const { client, hops } = await connectChain(engine, entry, onKeyboardInteractive);
   return await new Promise<ShellSession>((resolve, reject) => {
-    client.shell({ term: 'xterm-256color', cols: size.cols, rows: size.rows }, (error, stream) => {
+    client.shell(
+      { term: 'xterm-256color', cols: size.cols, rows: size.rows, width: 0, height: 0 },
+      (error, stream) => {
       if (error !== undefined) {
         try {
           client.end();
@@ -90,7 +92,7 @@ export async function openShell(
         },
         resize: (cols, rows) => {
           try {
-            stream.setWindow(rows, cols, rows, cols);
+            stream.setWindow(rows, cols, 0, 0);
           } catch {
             /* gone */
           }

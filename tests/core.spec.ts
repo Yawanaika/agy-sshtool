@@ -6,6 +6,8 @@ import * as path from 'node:path';
 import ssh2 from 'ssh2';
 import { afterEach, describe, expect, it } from 'vitest';
 import { expandProxyTokens } from '../src/engine/proxy-command.js';
+import { McpTerminalRegistry } from '../src/engine/terminal-sessions.js';
+import type { ShellSession } from '../src/engine/pty.js';
 import { ChallengeStore, classifyShellCommand } from '../src/guard/index.js';
 import { handleSshToolAction, SshToolError, SshToolService } from '../src/manager.js';
 import { createSshToolServer } from '../src/mcp/server.js';
@@ -328,6 +330,37 @@ describe('agy-sshtool core security, store & engine', () => {
     const attached = service.engine.terminals.attach(termInfo.sessionId);
     expect(attached?.chunks.map((c) => c.data).join('')).toContain('WELCOME_PTY');
     expect(service.engine.terminals.close(termInfo.sessionId)).toBe(true);
+
+    // 5b. Pending resize/attach while session is still connecting is applied once shell is ready
+    const resizeEvents: Array<{ cols: number; rows: number }> = [];
+    let releaseShell!: (shell: ShellSession) => void;
+    const pendingReg = new McpTerminalRegistry({
+      openShell: (_alias, size) => {
+        resizeEvents.push({ cols: size.cols, rows: size.rows });
+        return new Promise<ShellSession>((resolve) => {
+          releaseShell = resolve;
+        });
+      },
+    });
+    const openingPromise = pendingReg.open('box-1', 80, 24);
+    await new Promise((r) => setTimeout(r, 20));
+    const connectingInfo = pendingReg.list()[0]!;
+    expect(connectingInfo.state).toBe('connecting');
+    expect(pendingReg.resize(connectingInfo.sessionId, 132, 40)).toBe(true);
+    releaseShell({
+      send: () => {},
+      resize: (cols, rows) => resizeEvents.push({ cols, rows }),
+      close: () => {},
+      pause: () => {},
+      resume: () => {},
+    });
+    const readyInfo = await openingPromise;
+    expect(readyInfo.state).toBe('ready');
+    expect(resizeEvents).toEqual([
+      { cols: 80, rows: 24 },
+      { cols: 132, rows: 40 },
+    ]);
+    pendingReg.dispose();
 
     // 6. Local 127.0.0.1 port-forward tunnel
     const tun = await service.startTunnel('box-1', {
