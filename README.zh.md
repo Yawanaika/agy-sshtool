@@ -1,13 +1,14 @@
-# agy-sshtool · Antigravity (AGY) 原生 SSH 运维插件与交互式控制台
+# agy-sshtool · Antigravity (AGY) 原生 SSH & SFTP MCP 插件与交互式控制台
 
 [English](README.md) | 中文
 
 [![npm version](https://img.shields.io/npm/v/agy-sshtool.svg)](https://www.npmjs.com/package/agy-sshtool)
+[![npm downloads](https://img.shields.io/npm/dm/agy-sshtool.svg)](https://www.npmjs.com/package/agy-sshtool)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
 
-专用于 **Antigravity (AGY)** 的原生 SSH 远程运维插件与 SEP-1865 MCP App 可视化控制台：内置持久化 `ssh2` 连接池、多跳 `ProxyJump` / `ProxyCommand`、可选 `ForwardAgent`、**纯 MCP 通道零本地端口的 `xterm.js` 多标签 Web 终端**、可视化 SFTP 文件浏览与传输、`127.0.0.1` 本地端口转发隧道、多机并发集群执行、托管密钥库、`~/.ssh/config` 一键导入、高危命令二次确认、可选项目级授权与全量审计日志。
+专用于 **Google Antigravity (AGY)** 的原生 SSH & SFTP 远程运维插件、MCP 服务端与 **SEP-1865 MCP App** 可视化控制台：内置持久化 `ssh2` 连接池、多跳 `ProxyJump` / `ProxyCommand`、可选 `ForwardAgent`、**纯 MCP 通道零本地端口的 `xterm.js` 多标签 Web 终端**、可视化 SFTP 文件浏览与传输、`127.0.0.1` 本地端口转发隧道、多机并发集群执行、托管密钥库、`~/.ssh/config` 一键导入、高危命令二次确认、可选项目级授权与全量审计日志。
 
 ---
 
@@ -144,6 +145,12 @@ npm run typecheck   # 校验服务端与前端双 tsconfig
 npm run build       # 构建 dist/mcp/server.js 与单文件 dist/app/index.html
 npm test            # 运行 Vitest 单元与内嵌 ssh2 Server 集成测试
 ```
+
+---
+
+## 相关 AGY 插件
+
+- **[agy-dbtool](https://github.com/Yawanaika/agy-dbtool)** — 专用于 Antigravity (AGY) 的安全多数据库 MCP 服务端与可视化控制台，支持 MySQL、PostgreSQL、SQLite、Redis 与 MongoDB，提供 SQL 控制台、`ro`/`rw` 授权、高危二次确认与跨库数据传输。
 
 ---
 

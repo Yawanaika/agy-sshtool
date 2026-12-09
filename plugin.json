@@ -2,7 +2,7 @@
   "name": "agy-sshtool",
   "displayName": "AGY SSH Tool",
   "version": "1.0.2",
-  "description": "Remote Linux operations & interactive SSH console for Antigravity: persistent connection pool, ProxyJump/ProxyCommand/agent forwarding, multi-tab xterm.js terminal over MCP, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, danger confirmation, and audit logs.",
+  "description": "Native SSH & SFTP MCP server and interactive console for Google Antigravity (AGY): persistent ssh2 pool, ProxyJump/ProxyCommand/agent forwarding, multi-tab xterm.js terminal over MCP, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, danger confirmation, and audit logs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the SSH Tool console to manage hosts, launch a terminal, or browse remote files",

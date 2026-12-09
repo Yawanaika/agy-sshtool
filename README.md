@@ -1,13 +1,14 @@
-# agy-sshtool · Native SSH Tool & Interactive Console for Antigravity (AGY)
+# agy-sshtool · Native SSH & SFTP MCP Server & Interactive Console for Antigravity (AGY)
 
 English | [中文](README.zh.md)
 
 [![npm version](https://img.shields.io/npm/v/agy-sshtool.svg)](https://www.npmjs.com/package/agy-sshtool)
+[![npm downloads](https://img.shields.io/npm/dm/agy-sshtool.svg)](https://www.npmjs.com/package/agy-sshtool)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
 
-A native **Antigravity (AGY)** SSH plugin & interactive MCP App console for remote Linux server operations — featuring a persistent `ssh2` connection pool, multi-hop `ProxyJump` / `ProxyCommand`, opt-in agent forwarding, multi-tab `xterm.js` web terminal over pure MCP (zero local ports), visual SFTP browser & transfer, `127.0.0.1` port-forward tunnels, concurrent cluster execution, managed keys, `~/.ssh/config` import, danger confirmation, optional project grants, and append-only audit logs.
+A native **Google Antigravity (AGY)** SSH & SFTP plugin, MCP server, and interactive **SEP-1865 MCP App** console for remote Linux server operations — featuring a persistent `ssh2` connection pool, multi-hop `ProxyJump` / `ProxyCommand`, opt-in agent forwarding, multi-tab `xterm.js` web terminal over pure MCP (zero local ports), visual SFTP browser & transfer, `127.0.0.1` port-forward tunnels, concurrent cluster execution, managed keys, `~/.ssh/config` import, danger confirmation, optional project grants, and append-only audit logs.
 
 ---
 
@@ -144,6 +145,12 @@ npm run typecheck   # Type-check both server & app tsconfigs
 npm run build       # Build dist/mcp/server.js & single-file dist/app/index.html
 npm test            # Run Vitest unit & embedded ssh2 server integration tests
 ```
+
+---
+
+## Related AGY Plugins
+
+- **[agy-dbtool](https://github.com/Yawanaika/agy-dbtool)** — Safe multi-database MCP server & interactive MCP App console for Antigravity (AGY), supporting MySQL, PostgreSQL, SQLite, Redis, and MongoDB with SQL editor, `ro`/`rw` grants, danger confirmation, and cross-DB data transfer.
 
 ---
 
