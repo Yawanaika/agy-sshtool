@@ -410,7 +410,7 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
   const service = new SshToolService(store);
 
   const server = new Server(
-    { name: 'agy-sshtool', version: '1.0.2' },
+    { name: 'agy-sshtool', version: '1.0.3' },
     { capabilities: { tools: {}, resources: {} } },
   );
 

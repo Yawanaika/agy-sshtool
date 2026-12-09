@@ -16,11 +16,11 @@
 
 **纯 MCP 通道多标签 `xterm.js` 终端** — 全程通过 MCP 隧道驱动交互式 PTY（零本地 HTTP/WebSocket 端口），支持多跳 `ProxyJump`、256 KB 滚动回放与一键快照附加到对话：
 
-![AGY SSH Tool — 纯 MCP 通道 xterm.js 终端](docs/images/screenshot-terminal.png)
+![AGY SSH Tool — 纯 MCP 通道 xterm.js 终端](https://raw.githubusercontent.com/Yawanaika/agy-sshtool/main/docs/images/screenshot-terminal.png)
 
 **可视化 SFTP 文件浏览与传输** — 远端目录浏览、浏览器与本机路径上传下载，以及一键附加 `@ssh:<alias>:<path>` 引用：
 
-![AGY SSH Tool — 可视化 SFTP 文件浏览](docs/images/screenshot-sftp.png)
+![AGY SSH Tool — 可视化 SFTP 文件浏览](https://raw.githubusercontent.com/Yawanaika/agy-sshtool/main/docs/images/screenshot-sftp.png)
 
 ---
 

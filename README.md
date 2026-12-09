@@ -16,11 +16,11 @@ A native **Google Antigravity (AGY)** SSH & SFTP plugin, MCP server, and interac
 
 **Pure-MCP Multi-Tab `xterm.js` Terminal** — interactive PTY sessions tunneled strictly over MCP (zero local HTTP/WebSocket ports), with `ProxyJump` support, scrollback replay, and one-click snapshot attachment:
 
-![AGY SSH Tool — Pure-MCP xterm.js Terminal](docs/images/screenshot-terminal.png)
+![AGY SSH Tool — Pure-MCP xterm.js Terminal](https://raw.githubusercontent.com/Yawanaika/agy-sshtool/main/docs/images/screenshot-terminal.png)
 
 **Visual SFTP Browser & File Transfer** — remote directory navigation, browser & local-path uploads/downloads, and `@ssh:<alias>:<path>` chat context references:
 
-![AGY SSH Tool — Visual SFTP Browser](docs/images/screenshot-sftp.png)
+![AGY SSH Tool — Visual SFTP Browser](https://raw.githubusercontent.com/Yawanaika/agy-sshtool/main/docs/images/screenshot-sftp.png)
 
 ---
 
