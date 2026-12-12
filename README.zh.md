@@ -7,6 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
+[![M8ven_Score](https://m8ven.ai/badge/mcp/yawanaika/agy-sshtool)](https://m8ven.ai/mcp/yawanaika/agy-sshtool?s=readme)
 
 专用于 **Google Antigravity (AGY)** 的原生 SSH & SFTP 远程运维插件、MCP 服务端与 **SEP-1865 MCP App** 可视化控制台：内置持久化 `ssh2` 连接池、多跳 `ProxyJump` / `ProxyCommand`、可选 `ForwardAgent`、**纯 MCP 通道零本地端口的 `xterm.js` 多标签 Web 终端**、可视化 SFTP 文件浏览与传输、`127.0.0.1` 本地端口转发隧道、多机并发集群执行、托管密钥库、`~/.ssh/config` 一键导入、高危命令二次确认、可选项目级授权与全量审计日志。
 

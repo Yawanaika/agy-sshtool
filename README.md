@@ -7,6 +7,7 @@ English | [中文](README.zh.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
+[![M8ven_Score](https://m8ven.ai/badge/mcp/yawanaika/agy-sshtool)](https://m8ven.ai/mcp/yawanaika/agy-sshtool?s=readme)
 
 A native **Google Antigravity (AGY)** SSH & SFTP plugin, MCP server, and interactive **SEP-1865 MCP App** console for remote Linux server operations — featuring a persistent `ssh2` connection pool, multi-hop `ProxyJump` / `ProxyCommand`, opt-in agent forwarding, multi-tab `xterm.js` web terminal over pure MCP (zero local ports), visual SFTP browser & transfer, `127.0.0.1` port-forward tunnels, concurrent cluster execution, managed keys, `~/.ssh/config` import, danger confirmation, optional project grants, and append-only audit logs.
 
