@@ -10,7 +10,13 @@ import { McpTerminalRegistry } from '../src/engine/terminal-sessions.js';
 import type { ShellSession } from '../src/engine/pty.js';
 import { ChallengeStore, classifyShellCommand } from '../src/guard/index.js';
 import { handleSshToolAction, SshToolError, SshToolService } from '../src/manager.js';
-import { createSshToolServer } from '../src/mcp/server.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import { APP_MIME_TYPE, APP_RESOURCE_URI, createSshToolServer } from '../src/mcp/server.js';
 import { decryptExportBundle, encryptExportBundle, FileSecretVault, SshToolStore } from '../src/store/index.js';
 
 const { Server: Ssh2Server } = ssh2;
@@ -392,11 +398,224 @@ describe('agy-sshtool core security, store & engine', () => {
     expect(logs.some((l) => l.outcome === 'denied')).toBe(true);
   });
 
-  it('constructs MCP server cleanly with expected tools and resources', () => {
+  it('constructs MCP server cleanly with all 10 tools, complete annotations, and ui:// resource', async () => {
     const dir = makeTempDir();
     dirs.push(dir);
     const { server, service } = createSshToolServer(dir);
     cleanups.push(() => service.dispose());
-    expect(server).toBeDefined();
+
+    const handlers = (server as unknown as { _requestHandlers: Map<string, (req: unknown) => Promise<unknown>> })._requestHandlers;
+    const listTools = handlers.get(ListToolsRequestSchema.shape.method.value)!;
+    const listRes = handlers.get(ListResourcesRequestSchema.shape.method.value)!;
+    const readRes = handlers.get(ReadResourceRequestSchema.shape.method.value)!;
+
+    const { tools } = (await listTools({ method: 'tools/list', params: {} })) as {
+      tools: Array<{
+        name: string;
+        description?: string;
+        annotations?: {
+          title?: string;
+          readOnlyHint?: boolean;
+          destructiveHint?: boolean;
+          idempotentHint?: boolean;
+          openWorldHint?: boolean;
+        };
+        _meta?: Record<string, unknown>;
+      }>;
+    };
+
+    const modelTools = tools.filter((t) => {
+      const vis = (t._meta?.ui as { visibility?: string[] } | undefined)?.visibility;
+      return !vis || vis.includes('model');
+    });
+    const appOnlyTools = tools.filter((t) => {
+      const vis = (t._meta?.ui as { visibility?: string[] } | undefined)?.visibility;
+      return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app';
+    });
+    expect(modelTools.map((t) => t.name).sort()).toEqual(['open_ssh_console', 'ssh_manager']);
+    expect(appOnlyTools.map((t) => t.name).sort()).toEqual([
+      'app_cluster',
+      'app_grants',
+      'app_hosts',
+      'app_keys',
+      'app_sftp',
+      'app_state',
+      'app_terminal',
+      'app_tunnels',
+    ]);
+
+    for (const tool of tools) {
+      expect(typeof tool.description).toBe('string');
+      expect(tool.description!.trim().length).toBeGreaterThan(10);
+      expect(typeof tool.annotations?.readOnlyHint).toBe('boolean');
+      expect(typeof tool.annotations?.destructiveHint).toBe('boolean');
+      expect(typeof tool.annotations?.idempotentHint).toBe('boolean');
+      expect(typeof tool.annotations?.openWorldHint).toBe('boolean');
+    }
+
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    expect(byName.get('open_ssh_console')?.annotations).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(byName.get('ssh_manager')?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+
+    const { resources } = (await listRes({ method: 'resources/list', params: {} })) as {
+      resources: Array<{ uri: string; mimeType: string }>;
+    };
+    expect(resources[0]?.uri).toBe(APP_RESOURCE_URI);
+    expect(resources[0]?.mimeType).toBe(APP_MIME_TYPE);
+
+    const htmlRes = (await readRes({ method: 'resources/read', params: { uri: APP_RESOURCE_URI } })) as {
+      contents: Array<{ text: string; mimeType: string }>;
+    };
+    expect(htmlRes.contents[0]?.mimeType).toBe(APP_MIME_TYPE);
+    expect(htmlRes.contents[0]?.text.length).toBeGreaterThan(50);
+  });
+
+  it('invokes all 10 MCP tools (ssh_manager, open_ssh_console, app_state, app_hosts, app_keys, app_terminal, app_sftp, app_tunnels, app_cluster, app_grants) end-to-end', async () => {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    const sshd = await startEmbeddedSshServer('mcp-pass-123');
+    cleanups.push(() => sshd.close());
+
+    const { server, service } = createSshToolServer(dir);
+    cleanups.push(() => service.dispose());
+
+    type CallToolRes = {
+      isError?: boolean;
+      content: Array<{ type: string; text: string }>;
+      structuredContent?: Record<string, unknown>;
+    };
+    const handlers = (server as unknown as { _requestHandlers: Map<string, (req: unknown) => Promise<unknown>> })._requestHandlers;
+    const callTool = async (name: string, args: Record<string, unknown>): Promise<CallToolRes> =>
+      (await handlers.get(CallToolRequestSchema.shape.method.value)!({
+        method: 'tools/call',
+        params: { name, arguments: args },
+      })) as CallToolRes;
+
+    // 1. app_state
+    const statePatch = await callTool('app_state', { op: 'patch', patch: { activeProject: '/workspace/ssh-mcp' } });
+    expect(statePatch.structuredContent?.ok).toBe(true);
+    const stateGet = await callTool('app_state', { op: 'get' });
+    expect(stateGet.structuredContent?.ok).toBe(true);
+
+    // 2. app_keys
+    const keyCreated = await callTool('app_keys', {
+      op: 'create',
+      payload: { name: 'test-key', source: 'inline', privateKey: generateHostKeyPem() },
+    });
+    expect(keyCreated.structuredContent?.ok).toBe(true);
+    const keyId = (keyCreated.structuredContent?.data as { key: { id: string } }).key.id;
+    const keyList = await callTool('app_keys', { op: 'list' });
+    expect((keyList.structuredContent?.data as { keys: Array<{ id: string }> }).keys.some((k) => k.id === keyId)).toBe(true);
+
+    // 3. app_hosts
+    const hostCreated = await callTool('app_hosts', {
+      op: 'create',
+      payload: {
+        alias: 'mcp-box',
+        host: '127.0.0.1',
+        port: sshd.port,
+        user: 'tester',
+        auth: { kind: 'password', password: 'mcp-pass-123' },
+        environment: 'dev',
+        tags: ['mcp'],
+      },
+    });
+    expect(hostCreated.structuredContent?.ok).toBe(true);
+    const hostListed = await callTool('app_hosts', { op: 'list' });
+    expect((hostListed.structuredContent?.data as { hosts: Array<{ alias: string }> }).hosts.map((h) => h.alias)).toContain('mcp-box');
+    const hostTested = await callTool('app_hosts', { op: 'test', alias: 'mcp-box' });
+    expect(hostTested.structuredContent?.ok).toBe(true);
+
+    // 4. open_ssh_console
+    const opened = await callTool('open_ssh_console', { tab: 'hosts', alias: 'mcp-box', project_path: '/workspace/ssh-mcp' });
+    expect(opened.isError).toBeUndefined();
+    expect((opened.structuredContent?.hosts as unknown[]).length).toBe(1);
+
+    // 5. ssh_manager
+    const listedByModel = await callTool('ssh_manager', { action: 'list_hosts', project_path: '/workspace/ssh-mcp' });
+    expect(listedByModel.content[0]?.text).toContain('mcp-box');
+    const execByModel = await callTool('ssh_manager', {
+      action: 'exec',
+      alias: 'mcp-box',
+      command: 'echo mcp-ok',
+      project_path: '/workspace/ssh-mcp',
+    });
+    expect(execByModel.content[0]?.text).toContain('EXEC:echo mcp-ok');
+
+    // 6. app_cluster
+    const clusterSingle = await callTool('app_cluster', {
+      op: 'exec_single',
+      alias: 'mcp-box',
+      command: 'uname -a',
+      project_path: '/workspace/ssh-mcp',
+    });
+    expect(clusterSingle.structuredContent?.ok).toBe(true);
+    const clusterRun = await callTool('app_cluster', {
+      op: 'run',
+      aliases: ['mcp-box'],
+      command: 'uptime',
+      project_path: '/workspace/ssh-mcp',
+    });
+    expect(clusterRun.structuredContent?.ok).toBe(true);
+
+    // 7. app_terminal
+    const termOpened = await callTool('app_terminal', { op: 'open', alias: 'mcp-box', cols: 80, rows: 24 });
+    expect(termOpened.structuredContent?.ok).toBe(true);
+    const sid = (termOpened.structuredContent?.data as { sessionId: string }).sessionId;
+    const termList = await callTool('app_terminal', { op: 'list' });
+    expect((termList.structuredContent?.data as { sessions: Array<{ sessionId: string }> }).sessions.some((s) => s.sessionId === sid)).toBe(true);
+    const termPoll = await callTool('app_terminal', { op: 'poll', session_id: sid, after_seq: 0, wait_ms: 400 });
+    expect(termPoll.structuredContent?.ok).toBe(true);
+    const termWrite = await callTool('app_terminal', { op: 'write', session_id: sid, data: 'hello\n' });
+    expect(termWrite.structuredContent?.ok).toBe(true);
+    const termSnap = await callTool('app_terminal', { op: 'snapshot', session_id: sid });
+    expect(termSnap.structuredContent?.ok).toBe(true);
+    const termClosed = await callTool('app_terminal', { op: 'close', session_id: sid });
+    expect(termClosed.structuredContent?.ok).toBe(true);
+
+    // 8. app_tunnels
+    const tunList = await callTool('app_tunnels', { op: 'list' });
+    expect(tunList.structuredContent?.ok).toBe(true);
+    expect((tunList.structuredContent?.data as { tunnels: unknown[] }).tunnels).toEqual([]);
+
+    // 9. app_sftp (exercises handler & returns structured NOT_FOUND for unknown alias)
+    const sftpMissing = await callTool('app_sftp', { op: 'ls', alias: 'nonexistent-host', remote_path: '/' });
+    expect(sftpMissing.isError).toBe(true);
+    expect(sftpMissing.structuredContent?.ok).toBe(false);
+
+    // 10. app_grants
+    const grantSet = await callTool('app_grants', {
+      op: 'set_grant',
+      project_key: '/workspace/ssh-mcp',
+      target: 'mcp-box',
+      level: 'ro',
+    });
+    expect(grantSet.structuredContent?.ok).toBe(true);
+    const grantGet = await callTool('app_grants', { op: 'get' });
+    expect(grantGet.structuredContent?.ok).toBe(true);
+    const auditList = await callTool('app_grants', { op: 'audit_list', limit: 50 });
+    expect((auditList.structuredContent?.data as { entries: unknown[] }).entries.length).toBeGreaterThan(0);
+    const grantRemoved = await callTool('app_grants', {
+      op: 'remove_grant',
+      project_key: '/workspace/ssh-mcp',
+      target: 'mcp-box',
+    });
+    expect(grantRemoved.structuredContent?.ok).toBe(true);
+
+    // Cleanup host & key via app tools
+    const hostDeleted = await callTool('app_hosts', { op: 'delete', alias: 'mcp-box' });
+    expect(hostDeleted.structuredContent?.ok).toBe(true);
+    const keyDeleted = await callTool('app_keys', { op: 'delete', id: keyId });
+    expect(keyDeleted.structuredContent?.ok).toBe(true);
   });
 });

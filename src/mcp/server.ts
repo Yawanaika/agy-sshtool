@@ -112,7 +112,12 @@ function resolveModelProjectPath(requested: string | undefined, roots: string[],
   return GLOBAL_PROJECT_KEY;
 }
 
-const SSH_MANAGER_DESCRIPTION = `AGY SSH Tool (agy-sshtool) — operate configured remote Linux/SSH servers safely.
+const APP_ONLY_META = { ui: { visibility: ['app'] } };
+
+const TOOLS: Tool[] = [
+  {
+    name: 'ssh_manager',
+    description: `AGY SSH Tool (agy-sshtool) — operate configured remote Linux/SSH servers safely.
 
 Security & Authorization Model:
 - Hosts must first be configured in the AGY SSH Tool console (or imported from ~/.ssh/config).
@@ -129,14 +134,14 @@ Actions:
 - download: download a remote file to a local path (alias, remote_path, local_path).
 - ls: list entries in a remote directory via SFTP (alias, remote_path?).
 - tunnel: manage local 127.0.0.1 port-forward tunnels (tunnel_action: start|list|stop, alias?, remote_port?, remote_host?, local_port?, tunnel_id?).
-- test: test SSH reachability and measure latency (alias).`;
-
-const APP_ONLY_META = { ui: { visibility: ['app'] } };
-
-const TOOLS: Tool[] = [
-  {
-    name: 'ssh_manager',
-    description: SSH_MANAGER_DESCRIPTION,
+- test: test SSH reachability and measure latency (alias).`,
+    annotations: {
+      title: 'SSH Manager',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -177,6 +182,13 @@ const TOOLS: Tool[] = [
     name: 'open_ssh_console',
     description:
       'Open the interactive AGY SSH Tool console in the side pane (or global sidebar): manage SSH hosts & ~/.ssh/config import, multi-tab xterm.js PTY terminal over MCP, visual SFTP browser & transfer, local port-forward tunnels, cluster execution, managed keys, project grants, and audit log.',
+    annotations: {
+      title: 'Open SSH Console',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -204,6 +216,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_state',
     description: 'Get or update AGY SSH Tool MCP App UI state and runtime settings.',
+    annotations: {
+      title: 'App UI State',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -217,6 +236,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_hosts',
     description: 'Manage SSH hosts, connection tests, ~/.ssh/config import, and encrypted export/import.',
+    annotations: {
+      title: 'Manage SSH Hosts',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -240,6 +266,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_keys',
     description: 'Manage stored SSH private keys.',
+    annotations: {
+      title: 'Manage SSH Keys',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -254,6 +287,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_terminal',
     description: 'Pure-MCP interactive PTY terminal session control (open, attach, write, poll, resize, close, auth_response, list, snapshot).',
+    annotations: {
+      title: 'Interactive PTY Terminal',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -277,6 +317,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_sftp',
     description: 'Visual SFTP directory browsing and file upload/download.',
+    annotations: {
+      title: 'SFTP File Browser & Transfer',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -298,6 +345,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_tunnels',
     description: 'Manage local 127.0.0.1 SSH port-forward tunnels.',
+    annotations: {
+      title: 'SSH Port-Forward Tunnels',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -315,6 +369,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_cluster',
     description: 'Run single-host or cluster shell commands from the console with danger guard enforcement.',
+    annotations: {
+      title: 'Cluster Command Execution',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -336,6 +397,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_grants',
     description: 'Manage project/global grants and inspect audit logs.',
+    annotations: {
+      title: 'Manage Project Grants & Audit',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -410,7 +478,7 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
   const service = new SshToolService(store);
 
   const server = new Server(
-    { name: 'agy-sshtool', version: '1.0.3' },
+    { name: 'agy-sshtool', version: '1.0.4' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
