@@ -4,6 +4,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Duplex } from 'node:stream';
+import { isSafeAlias, isSafeHostname, isSafeUsername } from '../store/hosts.js';
 
 export interface ProxyTarget {
   host: string;
@@ -16,6 +17,21 @@ const MAX_STDERR = 4096;
 const KILL_GRACE_MS = 2_000;
 
 export function expandProxyTokens(command: string, target: ProxyTarget): string {
+  if (/[\r\n\0]/.test(command)) {
+    throw new Error('ProxyCommand must not contain newline or NUL control characters');
+  }
+  if (!isSafeHostname(target.host)) {
+    throw new Error(`Unsafe ProxyCommand %h host value rejected: '${target.host}'`);
+  }
+  if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+    throw new Error(`Invalid ProxyCommand %p port value rejected: '${String(target.port)}'`);
+  }
+  if (!isSafeUsername(target.user)) {
+    throw new Error(`Unsafe ProxyCommand %r username value rejected: '${target.user}'`);
+  }
+  if (!isSafeAlias(target.alias)) {
+    throw new Error(`Unsafe ProxyCommand %n alias value rejected: '${target.alias}'`);
+  }
   return command.replace(/%[hprn%]/g, (token) => {
     switch (token) {
       case '%h':

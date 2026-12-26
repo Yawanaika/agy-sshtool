@@ -1,8 +1,11 @@
+import type { BridgeRpcResult } from 'agy-plugin-kit/bridge';
 import type {
   AuditEntry,
   ClusterResult,
   GrantsConfig,
+  HostKeyPolicy,
   ImportConfigResult,
+  KnownHostRecord,
   RemoteDirEntry,
   SshKeySummary,
   SshPanelHostSummary,
@@ -18,7 +21,9 @@ export type {
   AuditEntry,
   ClusterResult,
   GrantsConfig,
+  HostKeyPolicy,
   ImportConfigResult,
+  KnownHostRecord,
   RemoteDirEntry,
   SshKeySummary,
   SshPanelHostSummary,
@@ -50,10 +55,6 @@ export interface AppServerState {
   };
 }
 
-export interface AppRpcResult<T = unknown> {
-  ok: boolean;
-  data?: T;
-  code?: string;
-  error?: string;
+export interface AppRpcResult<T = unknown> extends BridgeRpcResult<T> {
   details?: Record<string, unknown>;
 }

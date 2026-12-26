@@ -7,27 +7,45 @@ import type { SshPanelHostSummary, TunnelInfo } from '../types';
 interface Props {
   lang: Lang;
   hosts: SshPanelHostSummary[];
+  initialAlias?: string;
   initialTunnels: TunnelInfo[];
   isVisible: boolean;
+  onTunnelsChange?: (tunnels: TunnelInfo[]) => void;
   onNotify: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
-export const TunnelsPanel: React.FC<Props> = ({ lang, hosts, initialTunnels, isVisible, onNotify }) => {
+export const TunnelsPanel: React.FC<Props> = ({
+  lang,
+  hosts,
+  initialAlias,
+  initialTunnels,
+  isVisible,
+  onTunnelsChange,
+  onNotify,
+}) => {
   const t = useT(lang);
   const [tunnels, setTunnels] = useState<TunnelInfo[]>(initialTunnels);
-  const [alias, setAlias] = useState(hosts[0]?.alias ?? '');
+  const [alias, setAlias] = useState(initialAlias || hosts[0]?.alias || '');
   const [localPort, setLocalPort] = useState('');
   const [remoteHost, setRemoteHost] = useState('127.0.0.1');
   const [remotePort, setRemotePort] = useState('5432');
   const [starting, setStarting] = useState(false);
 
   useEffect(() => {
-    if (!alias && hosts[0]) setAlias(hosts[0].alias);
-  }, [hosts, alias]);
+    setTunnels(initialTunnels);
+  }, [initialTunnels]);
+
+  useEffect(() => {
+    if (initialAlias) setAlias(initialAlias);
+    else if (!alias && hosts[0]) setAlias(hosts[0].alias);
+  }, [hosts, alias, initialAlias]);
 
   const refreshTunnels = async () => {
     const res = await bridge.callTool<{ tunnels: TunnelInfo[] }>('app_tunnels', { op: 'list' });
-    if (res.ok && res.data?.tunnels) setTunnels(res.data.tunnels);
+    if (res.ok && res.data?.tunnels) {
+      setTunnels(res.data.tunnels);
+      onTunnelsChange?.(res.data.tunnels);
+    }
   };
 
   // Auto-refresh every 5s while tab and document are visible

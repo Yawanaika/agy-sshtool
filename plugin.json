@@ -1,8 +1,17 @@
 {
   "name": "agy-sshtool",
   "displayName": "AGY SSH Tool",
-  "version": "1.0.4",
-  "description": "Native SSH & SFTP MCP server and interactive console for Google Antigravity (AGY): persistent ssh2 pool, ProxyJump/ProxyCommand/agent forwarding, multi-tab xterm.js terminal over MCP, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, danger confirmation, and audit logs.",
+  "version": "1.1.0",
+  "description": "Native SSH & SFTP MCP server and interactive console for Google Antigravity (AGY): persistent ssh2 pool, ProxyJump/ProxyCommand/agent forwarding, TOFU host-key verification, multi-tab xterm.js terminal over MCP, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, danger confirmation, and redacted rotating audit logs.",
+  "author": {
+    "name": "Yawanaika",
+    "url": "https://github.com/Yawanaika"
+  },
+  "homepage": "https://github.com/Yawanaika/agy-sshtool#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yawanaika/agy-sshtool.git"
+  },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the SSH Tool console to manage hosts, launch a terminal, or browse remote files",

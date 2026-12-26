@@ -1,12 +1,24 @@
 /**
  * SshToolService — core orchestrator enforcing:
- * - Optional project/global ro/rw grants (defaults to global 'rw', overridable per workspace/host)
+ * - Hybrid workspace/global ro/rw/deny grants (default 'ro'; 'prod' hosts default to 'none' until explicitly granted)
+ * - Strict read-only command allowlist for 'ro' grants and `ssh_query` (`exec_readonly` / `cluster_readonly`)
  * - Remote shell danger classification + SHA-256 scope-bound one-time confirmation challenges
- * - Append-only audit log for every agent & console operation
- * - Connection pool, PTY sessions, SFTP, port-forward tunnels, and cluster execution
+ * - Agent SFTP local sensitive-path & remote traversal boundaries
+ * - Rotating, secret-redacting audit log for every agent & console operation
+ * - Connection pool (with TOFU/strict host-key verification), PTY sessions, SFTP, port-forward tunnels, and cluster execution
  */
-import { SshEngine, resolveClusterTargets } from './engine/index.js';
-import { ChallengeStore, classifyShellCommand } from './guard/index.js';
+import { truncateUtf8 } from 'agy-plugin-kit/mcp';
+import {
+  assertSafeLocalDownloadPath,
+  assertSafeLocalUploadPath,
+  findMissingClusterAliases,
+  MAX_INLINE_TRANSFER_BYTES,
+  normalizeAbsoluteRemotePath,
+  resolveClusterTargets,
+  SshEngine,
+  type LsDetailedResult,
+} from './engine/index.js';
+import { ChallengeStore, classifyShellCommand, validateReadOnlyCommand } from './guard/index.js';
 import type {
   ClusterResult,
   DangerLevel,
@@ -14,10 +26,16 @@ import type {
   GrantLevel,
   RemoteDirEntry,
   SshHostSummary,
+  TerminalSessionInfo,
   TestResult,
   TunnelInfo,
 } from './protocol.js';
 import { GLOBAL_PROJECT_KEY, normalizeProjectKey, SshToolStore } from './store/index.js';
+
+export const MODEL_EXEC_MAX_BYTES = 24 * 1024;
+export const MODEL_CLUSTER_HOST_MAX_BYTES = 6 * 1024;
+export const MODEL_CLUSTER_TOTAL_MAX_BYTES = 48 * 1024;
+export const MODEL_LS_MAX_ENTRIES = 300;
 
 export type SshErrorCode =
   | 'UNAUTHORIZED_PROJECT'
@@ -39,10 +57,23 @@ export class SshToolError extends Error {
   }
 }
 
-export interface SshToolActionArgs {
-  action: 'list_hosts' | 'exec' | 'cluster' | 'upload' | 'download' | 'ls' | 'tunnel' | 'test';
+export interface SshQueryActionArgs {
+  action: 'list_hosts' | 'ls' | 'test' | 'tunnel_list' | 'exec_readonly' | 'cluster_readonly';
   project_path?: string;
   query?: string;
+  alias?: string;
+  remote_path?: string;
+  command?: string;
+  timeout_ms?: number;
+  aliases?: string[];
+  environment?: string;
+  tags?: string[];
+  max_workers?: number;
+}
+
+export interface SshExecuteActionArgs {
+  action: 'exec' | 'cluster' | 'upload' | 'download' | 'tunnel';
+  project_path?: string;
   alias?: string;
   command?: string;
   timeout_ms?: number;
@@ -61,6 +92,37 @@ export interface SshToolActionArgs {
   challenge_id?: string;
 }
 
+export type SshToolActionArgs =
+  | SshQueryActionArgs
+  | SshExecuteActionArgs
+  | {
+      action: 'list_hosts' | 'exec' | 'cluster' | 'upload' | 'download' | 'ls' | 'tunnel' | 'test';
+      project_path?: string;
+      query?: string;
+      alias?: string;
+      command?: string;
+      timeout_ms?: number;
+      aliases?: string[];
+      environment?: string;
+      tags?: string[];
+      max_workers?: number;
+      local_path?: string;
+      remote_path?: string;
+      recursive?: boolean;
+      tunnel_action?: 'start' | 'list' | 'stop';
+      remote_port?: number;
+      remote_host?: string;
+      local_port?: number;
+      tunnel_id?: string;
+      challenge_id?: string;
+    };
+
+export interface ModelActionResult {
+  text: string;
+  /** Compact metadata summary for structuredContent (never duplicates large stdout/entries). */
+  summary: Record<string, unknown>;
+}
+
 export class SshToolService {
   readonly store: SshToolStore;
   readonly engine: SshEngine;
@@ -71,17 +133,30 @@ export class SshToolService {
     const ui = this.store.uiState.get();
     this.engine = new SshEngine(this.store.hosts, {
       connectTimeoutMs: ui.connectTimeoutMs,
+      knownHosts: this.store.knownHosts,
+    });
+    // Recycle pooled connections/tunnels/terminals whenever managed keys or imported hosts change
+    this.store.hosts.setOnHostsAffected((aliases) => {
+      for (const alias of aliases) {
+        this.engine.dropAlias(alias);
+      }
     });
     this.challenges = new ChallengeStore();
   }
 
   effectiveGrant(projectKey: string, alias: string): GrantLevel {
-    return this.store.grants.effectiveGrant(projectKey, alias);
+    const entry = this.store.hosts.find(alias);
+    return this.store.grants.effectiveGrant(projectKey, alias, {
+      environment: entry?.environment,
+    });
   }
 
   private assertHostExists(alias: string): void {
     if (!alias || !this.store.hosts.find(alias)) {
-      throw new SshToolError('NOT_FOUND', `SSH host alias '${alias}' not found. Configure it in AGY SSH Tool console first.`);
+      throw new SshToolError(
+        'NOT_FOUND',
+        `SSH host alias '${alias}' not found. Configure it in AGY SSH Tool console first.`,
+      );
     }
   }
 
@@ -95,6 +170,11 @@ export class SshToolService {
   ): GrantLevel {
     const grant = this.effectiveGrant(projectKey, alias);
     if (grant === 'none') {
+      const env = this.store.hosts.find(alias)?.environment;
+      const prodHint =
+        env && /^(prod|production)$/i.test(env.trim())
+          ? " Production hosts ('prod') default to denied until explicitly granted."
+          : '';
       this.store.audit.record({
         actor,
         projectKey,
@@ -107,8 +187,8 @@ export class SshToolService {
       });
       throw new SshToolError(
         'UNAUTHORIZED_PROJECT',
-        `Access to SSH host '${alias}' is denied for project '${projectKey}'. Open the SSH Tool console (open_ssh_console) -> Grants tab to adjust access.`,
-        { alias, projectKey },
+        `Access to SSH host '${alias}' is denied for project '${projectKey}'.${prodHint} Open the SSH Tool console (open_ssh_console) -> Grants tab to adjust access.`,
+        { alias, projectKey, ...(env ? { environment: env } : {}) },
       );
     }
     if (required === 'rw' && grant === 'ro') {
@@ -140,43 +220,39 @@ export class SshToolService {
     action: string,
     alias?: string,
     challengeId?: string,
+    forceReadOnly = false,
   ): DangerLevel {
     const verdict = classifyShellCommand(command);
-    if (verdict.level === 'warning' && grant === 'ro') {
-      this.store.audit.record({
-        actor,
-        projectKey,
-        action,
-        alias,
-        command,
-        dangerLevel: 'warning',
-        outcome: 'denied',
-        detail: verdict.reason ?? 'Write command blocked on ro grant',
-      });
-      throw new SshToolError(
-        'READ_ONLY',
-        `Command appears to modify remote state (${verdict.reason ?? 'write operation'}), which is blocked under read-only (ro) grant for '${alias ?? scopeKey}'.`,
-        { alias, projectKey, grant, reason: verdict.reason },
-      );
-    }
-    if (verdict.level === 'danger') {
-      if (grant === 'ro') {
+
+    if (forceReadOnly || grant === 'ro') {
+      const roCheck = validateReadOnlyCommand(command);
+      if (!roCheck.allowed) {
+        const dangerLevel: DangerLevel = verdict.level === 'none' ? 'warning' : verdict.level;
         this.store.audit.record({
           actor,
           projectKey,
           action,
           alias,
           command,
-          dangerLevel: 'danger',
+          dangerLevel,
           outcome: 'denied',
-          detail: `Dangerous command blocked on ro grant: ${verdict.reason ?? ''}`,
+          detail: roCheck.reason ?? 'Command blocked in read-only mode',
         });
-        throw new SshToolError(
-          'READ_ONLY',
-          `Dangerous command blocked under read-only (ro) grant: ${verdict.reason ?? ''}`,
-          { alias, projectKey, grant, reason: verdict.reason },
-        );
+        const guidance = forceReadOnly
+          ? `Command is not allowed by read-only ssh_query (${roCheck.reason ?? 'not in safe read-only allowlist'}). Use ssh_execute if write/mutating execution is intended and authorized.`
+          : `Command blocked under read-only (ro) grant for '${alias ?? scopeKey}' (${roCheck.reason ?? 'not in safe read-only allowlist'}). Grant 'rw' access in open_ssh_console -> Grants and use ssh_execute.`;
+        throw new SshToolError('READ_ONLY', guidance, {
+          alias,
+          projectKey,
+          grant,
+          forceReadOnly,
+          reason: roCheck.reason,
+        });
       }
+      return 'none';
+    }
+
+    if (verdict.level === 'danger') {
       if (challengeId && this.challenges.consume(challengeId, command, scopeKey)) {
         return 'danger';
       }
@@ -222,11 +298,13 @@ export class SshToolService {
       timeoutMs?: number;
       challengeId?: string;
       signal?: AbortSignal;
+      forceReadOnly?: boolean;
     },
   ): Promise<ExecResult> {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(options.projectKey);
-    const grant = this.assertGrant(projectKey, alias, 'ro', options.actor, 'exec', command);
+    const actionName = options.forceReadOnly ? 'exec_readonly' : 'exec';
+    const grant = this.assertGrant(projectKey, alias, 'ro', options.actor, actionName, command);
     const scopeKey = `exec:${projectKey}:${alias}`;
     const dangerLevel = this.enforceCommandGuard(
       command,
@@ -234,9 +312,10 @@ export class SshToolService {
       grant,
       options.actor,
       projectKey,
-      'exec',
+      actionName,
       alias,
       options.challengeId,
+      options.forceReadOnly === true,
     );
 
     const started = Date.now();
@@ -246,7 +325,7 @@ export class SshToolService {
       this.store.audit.record({
         actor: options.actor,
         projectKey,
-        action: 'exec',
+        action: actionName,
         alias,
         command,
         dangerLevel,
@@ -260,7 +339,7 @@ export class SshToolService {
       this.store.audit.record({
         actor: options.actor,
         projectKey,
-        action: 'exec',
+        action: actionName,
         alias,
         command,
         dangerLevel,
@@ -283,8 +362,12 @@ export class SshToolService {
     actor: 'agent' | 'console';
     challengeId?: string;
     signal?: AbortSignal;
+    forceReadOnly?: boolean;
   }): Promise<ClusterResult[]> {
     const projectKey = normalizeProjectKey(options.projectKey);
+    const actionName = options.forceReadOnly ? 'cluster_readonly' : 'cluster';
+    const missingAliases = findMissingClusterAliases(this.engine, options.aliases);
+
     let targets: string[];
     try {
       targets = resolveClusterTargets(this.engine, {
@@ -295,27 +378,87 @@ export class SshToolService {
     } catch (err) {
       throw new SshToolError('INVALID_ARGS', err instanceof Error ? err.message : String(err));
     }
-    if (targets.length === 0) return [];
+    if (targets.length === 0) {
+      if (missingAliases.length > 0) {
+        const msg = `Unknown host alias(es): ${missingAliases.join(', ')}`;
+        this.store.audit.record({
+          actor: options.actor,
+          projectKey,
+          action: actionName,
+          alias: missingAliases.join(','),
+          command: options.command,
+          dangerLevel: 'none',
+          outcome: 'error',
+          detail: msg,
+        });
+        throw new SshToolError('NOT_FOUND', msg, { missingAliases });
+      }
+      return [];
+    }
+
+    // Strict read-only guard for ssh_query cluster_readonly regardless of host rw grants
+    if (options.forceReadOnly) {
+      const roCheck = validateReadOnlyCommand(options.command);
+      if (!roCheck.allowed) {
+        const verdict = classifyShellCommand(options.command);
+        this.store.audit.record({
+          actor: options.actor,
+          projectKey,
+          action: actionName,
+          alias: targets.join(','),
+          command: options.command,
+          dangerLevel: verdict.level === 'none' ? 'warning' : verdict.level,
+          outcome: 'denied',
+          detail: roCheck.reason ?? 'Command blocked by read-only ssh_query guard',
+        });
+        throw new SshToolError(
+          'READ_ONLY',
+          `Command is not allowed by read-only ssh_query (${roCheck.reason ?? 'not in safe read-only allowlist'}). Use ssh_execute if write/mutating execution is intended and authorized.`,
+          { targets, projectKey, forceReadOnly: true, reason: roCheck.reason },
+        );
+      }
+    }
 
     // Check aggregate permission & command danger guard before dispatching to cluster
     const grants = targets.map((a) => ({ alias: a, grant: this.effectiveGrant(projectKey, a) }));
     const allowedAliases = new Set(grants.filter((g) => g.grant !== 'none').map((g) => g.alias));
     if (allowedAliases.size === 0) {
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: actionName,
+        alias: targets.join(','),
+        command: options.command,
+        dangerLevel: 'none',
+        outcome: 'denied',
+        detail: `No authorized hosts among [${targets.join(', ')}] for project '${projectKey}'`,
+      });
       throw new SshToolError(
         'UNAUTHORIZED_PROJECT',
         `None of the matched hosts (${targets.join(', ')}) are authorized for project '${projectKey}'.`,
       );
     }
 
-    const verdict = classifyShellCommand(options.command);
-    const needsRw = verdict.level === 'warning' || verdict.level === 'danger';
+    const roCheck = validateReadOnlyCommand(options.command);
+    const needsRw = !roCheck.allowed;
     const runnableAliases = new Set(
       grants.filter((g) => (needsRw ? g.grant === 'rw' : g.grant !== 'none')).map((g) => g.alias),
     );
     if (runnableAliases.size === 0) {
+      const verdict = classifyShellCommand(options.command);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: actionName,
+        alias: targets.join(','),
+        command: options.command,
+        dangerLevel: verdict.level === 'none' ? 'warning' : verdict.level,
+        outcome: 'denied',
+        detail: `Write/non-read-only command blocked: matched hosts lack 'rw' grant (${roCheck.reason ?? ''})`,
+      });
       throw new SshToolError(
         'READ_ONLY',
-        `Command requires 'rw' grant, but matched hosts only have 'ro' or 'none' for project '${projectKey}'.`,
+        `Command requires 'rw' grant (${roCheck.reason ?? 'not strictly read-only'}), but matched hosts only have 'ro' or 'none' for project '${projectKey}'.`,
       );
     }
 
@@ -323,33 +466,51 @@ export class SshToolService {
     const dangerLevel = this.enforceCommandGuard(
       options.command,
       scopeKey,
-      'rw',
+      needsRw ? 'rw' : 'ro',
       options.actor,
       projectKey,
-      'cluster',
+      actionName,
       [...runnableAliases].join(','),
       options.challengeId,
+      options.forceReadOnly === true,
     );
 
     const started = Date.now();
-    const results = await this.engine.cluster({
-      command: options.command,
-      aliases: options.aliases,
-      environment: options.environment,
-      tags: options.tags,
-      timeoutMs: options.timeoutMs,
-      maxWorkers: options.maxWorkers,
-      signal: options.signal,
-      allowAlias: (alias) => runnableAliases.has(alias),
-    });
+    let results: ClusterResult[];
+    try {
+      results = await this.engine.cluster({
+        command: options.command,
+        aliases: options.aliases,
+        environment: options.environment,
+        tags: options.tags,
+        timeoutMs: options.timeoutMs,
+        maxWorkers: options.maxWorkers,
+        signal: options.signal,
+        allowAlias: (alias) => runnableAliases.has(alias),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: actionName,
+        alias: targets.join(','),
+        command: options.command,
+        dangerLevel,
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        detail: msg,
+      });
+      throw new SshToolError('INVALID_ARGS', msg);
+    }
 
     this.store.uiState.pushRecentCommand(options.command);
     const okCount = results.filter((r) => r.ok).length;
     this.store.audit.record({
       actor: options.actor,
       projectKey,
-      action: 'cluster',
-      alias: targets.join(','),
+      action: actionName,
+      alias: [...targets, ...missingAliases].join(','),
       command: options.command,
       dangerLevel,
       outcome: okCount === results.length ? 'ok' : 'error',
@@ -368,6 +529,26 @@ export class SshToolService {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(options.projectKey);
     this.assertGrant(projectKey, alias, 'rw', options.actor, 'upload', `${localPath} -> ${remotePath}`);
+
+    if (options.actor === 'agent') {
+      try {
+        assertSafeLocalUploadPath(localPath, this.store.dataDir);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.store.audit.record({
+          actor: options.actor,
+          projectKey,
+          action: 'upload',
+          alias,
+          command: `${localPath} -> ${remotePath}`,
+          dangerLevel: 'danger',
+          outcome: 'denied',
+          detail: msg,
+        });
+        throw new SshToolError('INVALID_ARGS', msg);
+      }
+    }
+
     const started = Date.now();
     try {
       const res = await this.engine.upload(alias, localPath, remotePath, options.recursive === true);
@@ -409,6 +590,27 @@ export class SshToolService {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(options.projectKey);
     this.assertGrant(projectKey, alias, 'ro', options.actor, 'download', `${remotePath} -> ${localPath}`);
+
+    try {
+      normalizeAbsoluteRemotePath(remotePath);
+      if (options.actor === 'agent') {
+        assertSafeLocalDownloadPath(localPath, this.store.dataDir);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'download',
+        alias,
+        command: `${remotePath} -> ${localPath}`,
+        dangerLevel: 'danger',
+        outcome: 'denied',
+        detail: msg,
+      });
+      throw new SshToolError('INVALID_ARGS', msg);
+    }
+
     const started = Date.now();
     try {
       const res = await this.engine.download(alias, remotePath, localPath);
@@ -441,19 +643,307 @@ export class SshToolService {
     }
   }
 
+  async lsDetailed(
+    alias: string,
+    remotePath: string,
+    options: { projectKey: string; actor: 'agent' | 'console'; maxEntries?: number },
+  ): Promise<LsDetailedResult> {
+    this.assertHostExists(alias);
+    const projectKey = normalizeProjectKey(options.projectKey);
+    this.assertGrant(projectKey, alias, 'ro', options.actor, 'ls', remotePath);
+    const started = Date.now();
+    try {
+      const res = await this.engine.lsDetailed(alias, remotePath, options.maxEntries ?? 0);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'ls',
+        alias,
+        command: res.path,
+        dangerLevel: 'none',
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+        detail: `${res.entries.length}/${res.total} entries${res.truncated ? ' (truncated)' : ''}`,
+      });
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'ls',
+        alias,
+        command: remotePath,
+        dangerLevel: 'none',
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        detail: msg,
+      });
+      throw new SshToolError('SSH_ERROR', msg);
+    }
+  }
+
   async ls(
     alias: string,
     remotePath: string,
     options: { projectKey: string; actor: 'agent' | 'console' },
   ): Promise<RemoteDirEntry[]> {
+    const res = await this.lsDetailed(alias, remotePath, options);
+    return res.entries;
+  }
+
+  async mkdir(
+    alias: string,
+    remotePath: string,
+    options: { projectKey: string; actor: 'agent' | 'console' },
+  ): Promise<string> {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(options.projectKey);
-    this.assertGrant(projectKey, alias, 'ro', options.actor, 'ls', remotePath);
+    this.assertGrant(projectKey, alias, 'rw', options.actor, 'sftp_mkdir', remotePath);
+    const started = Date.now();
     try {
-      return await this.engine.ls(alias, remotePath);
+      const normalized = normalizeAbsoluteRemotePath(remotePath);
+      await this.engine.mkdir(alias, normalized);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'sftp_mkdir',
+        alias,
+        command: normalized,
+        dangerLevel: 'warning',
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+      });
+      return normalized;
     } catch (err) {
-      throw new SshToolError('SSH_ERROR', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'sftp_mkdir',
+        alias,
+        command: remotePath,
+        dangerLevel: 'warning',
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        detail: msg,
+      });
+      throw new SshToolError('SSH_ERROR', msg);
     }
+  }
+
+  async removeRemote(
+    alias: string,
+    remotePath: string,
+    isDir: boolean,
+    options: { projectKey: string; actor: 'agent' | 'console' },
+  ): Promise<string> {
+    this.assertHostExists(alias);
+    const projectKey = normalizeProjectKey(options.projectKey);
+    this.assertGrant(projectKey, alias, 'rw', options.actor, 'sftp_remove', remotePath);
+    const started = Date.now();
+    try {
+      const normalized = normalizeAbsoluteRemotePath(remotePath);
+      await this.engine.removeRemote(alias, normalized, isDir);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'sftp_remove',
+        alias,
+        command: normalized,
+        dangerLevel: 'warning',
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+        detail: isDir ? 'rmdir' : 'unlink',
+      });
+      return normalized;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'sftp_remove',
+        alias,
+        command: remotePath,
+        dangerLevel: 'warning',
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        detail: msg,
+      });
+      throw new SshToolError('SSH_ERROR', msg);
+    }
+  }
+
+  async uploadBuffer(
+    alias: string,
+    remotePath: string,
+    contentBase64: string,
+    options: { projectKey: string; actor: 'agent' | 'console' },
+  ): Promise<{ bytes: number }> {
+    this.assertHostExists(alias);
+    const projectKey = normalizeProjectKey(options.projectKey);
+    this.assertGrant(projectKey, alias, 'rw', options.actor, 'upload', `browser -> ${remotePath}`);
+
+    // Pre-check base64 string length before decoding to avoid OOM DoS
+    const maxBase64Chars = Math.ceil((MAX_INLINE_TRANSFER_BYTES * 4) / 3) + 64;
+    if (contentBase64.length > maxBase64Chars) {
+      const msg = `Inline upload exceeds ${(MAX_INLINE_TRANSFER_BYTES / 1024 / 1024).toFixed(1)} MiB limit; use local path upload instead`;
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'upload',
+        alias,
+        command: `browser -> ${remotePath}`,
+        dangerLevel: 'warning',
+        outcome: 'denied',
+        detail: msg,
+      });
+      throw new SshToolError('INVALID_ARGS', msg);
+    }
+
+    const buf = Buffer.from(contentBase64, 'base64');
+    if (buf.length > MAX_INLINE_TRANSFER_BYTES) {
+      const msg = `Inline upload exceeds ${(MAX_INLINE_TRANSFER_BYTES / 1024 / 1024).toFixed(1)} MiB limit (${buf.length} bytes)`;
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'upload',
+        alias,
+        command: `browser -> ${remotePath}`,
+        dangerLevel: 'warning',
+        outcome: 'denied',
+        detail: msg,
+      });
+      throw new SshToolError('INVALID_ARGS', msg);
+    }
+
+    const started = Date.now();
+    try {
+      const res = await this.engine.uploadBuffer(alias, remotePath, buf);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'upload',
+        alias,
+        command: `browser -> ${remotePath}`,
+        dangerLevel: 'warning',
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+        detail: `${res.bytes} bytes`,
+      });
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'upload',
+        alias,
+        command: `browser -> ${remotePath}`,
+        dangerLevel: 'warning',
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        detail: msg,
+      });
+      throw new SshToolError('SSH_ERROR', msg);
+    }
+  }
+
+  async downloadBuffer(
+    alias: string,
+    remotePath: string,
+    options: { projectKey: string; actor: 'agent' | 'console'; maxBytes?: number },
+  ): Promise<{ data: Buffer; bytes: number }> {
+    this.assertHostExists(alias);
+    const projectKey = normalizeProjectKey(options.projectKey);
+    this.assertGrant(projectKey, alias, 'ro', options.actor, 'download', `${remotePath} -> browser`);
+    const started = Date.now();
+    try {
+      const res = await this.engine.downloadBuffer(alias, remotePath, options.maxBytes ?? MAX_INLINE_TRANSFER_BYTES);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'download',
+        alias,
+        command: `${remotePath} -> browser`,
+        dangerLevel: 'none',
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+        detail: `${res.bytes} bytes`,
+      });
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'download',
+        alias,
+        command: `${remotePath} -> browser`,
+        dangerLevel: 'none',
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        detail: msg,
+      });
+      throw new SshToolError('SSH_ERROR', msg);
+    }
+  }
+
+  async openTerminal(
+    alias: string,
+    cols: number,
+    rows: number,
+    options: { projectKey: string; actor: 'agent' | 'console' },
+  ): Promise<TerminalSessionInfo> {
+    this.assertHostExists(alias);
+    const projectKey = normalizeProjectKey(options.projectKey);
+    this.assertGrant(projectKey, alias, 'rw', options.actor, 'terminal_open');
+    try {
+      const info = await this.engine.terminals.open(alias, cols, rows);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'terminal_open',
+        alias,
+        dangerLevel: 'none',
+        outcome: 'ok',
+        detail: info.sessionId,
+      });
+      return info;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'terminal_open',
+        alias,
+        dangerLevel: 'none',
+        outcome: 'error',
+        detail: msg,
+      });
+      throw new SshToolError('SSH_ERROR', msg);
+    }
+  }
+
+  closeTerminal(sessionId: string, options: { projectKey: string; actor: 'agent' | 'console' }): boolean {
+    const projectKey = normalizeProjectKey(options.projectKey);
+    const existing = this.engine.terminals.list().find((s) => s.sessionId === sessionId);
+    const closed = this.engine.terminals.close(sessionId);
+    this.store.audit.record({
+      actor: options.actor,
+      projectKey,
+      action: 'terminal_close',
+      alias: existing?.alias,
+      dangerLevel: 'none',
+      outcome: closed ? 'ok' : 'error',
+      detail: sessionId,
+    });
+    return closed;
+  }
+
+  listTunnels(projectKey: string): TunnelInfo[] {
+    const normProject = normalizeProjectKey(projectKey);
+    return this.engine.listTunnels().filter((t) => this.effectiveGrant(normProject, t.alias) !== 'none');
   }
 
   async startTunnel(
@@ -462,7 +952,14 @@ export class SshToolService {
   ): Promise<TunnelInfo> {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(opts.projectKey);
-    this.assertGrant(projectKey, alias, 'rw', opts.actor, 'tunnel_start', `${opts.remoteHost ?? '127.0.0.1'}:${opts.remotePort}`);
+    this.assertGrant(
+      projectKey,
+      alias,
+      'rw',
+      opts.actor,
+      'tunnel_start',
+      `${opts.remoteHost ?? '127.0.0.1'}:${opts.remotePort}`,
+    );
     try {
       const info = await this.engine.startTunnel(alias, {
         remotePort: opts.remotePort,
@@ -496,11 +993,17 @@ export class SshToolService {
   }
 
   stopTunnel(id: string, projectKey: string, actor: 'agent' | 'console'): boolean {
+    const normProject = normalizeProjectKey(projectKey);
+    const existing = this.engine.tunnels.get(id);
+    if (existing) {
+      this.assertGrant(normProject, existing.alias, 'rw', actor, 'tunnel_stop', id);
+    }
     const stopped = this.engine.stopTunnel(id);
     this.store.audit.record({
       actor,
-      projectKey: normalizeProjectKey(projectKey),
+      projectKey: normProject,
       action: 'tunnel_stop',
+      alias: existing?.alias,
       command: id,
       dangerLevel: 'none',
       outcome: stopped ? 'ok' : 'error',
@@ -537,8 +1040,8 @@ function renderHostsTable(hosts: SshHostSummary[]): string {
   if (hosts.length === 0) {
     return 'No SSH hosts configured. Use `open_ssh_console` to add hosts or import from ~/.ssh/config.';
   }
-  const header = 'alias | host | port | user | auth | proxy | forward | grant | env | tags | description';
-  const sep = '--- | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---';
+  const header = 'alias | host | port | user | auth | hostKey | proxy | forward | grant | env | tags | description';
+  const sep = '--- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---';
   const rows = hosts.map((h) =>
     [
       h.alias,
@@ -546,9 +1049,10 @@ function renderHostsTable(hosts: SshHostSummary[]): string {
       String(h.port),
       h.user,
       h.auth,
+      h.hostKeyPolicy,
       h.proxyJump.length > 0 ? 'jump:' + h.proxyJump.join(',') : h.proxyCommandConfigured ? 'proxy-command' : '-',
       h.forwardAgent ? 'yes' : '-',
-      h.effectiveGrant ?? 'rw',
+      h.effectiveGrant ?? 'ro',
       h.environment ?? '-',
       h.tags.length > 0 ? h.tags.join(',') : '-',
       h.description ?? '',
@@ -557,41 +1061,218 @@ function renderHostsTable(hosts: SshHostSummary[]): string {
   return [header, sep, ...rows].join('\n');
 }
 
-function renderExecResult(result: ExecResult): string {
+function renderExecResultSlim(result: ExecResult): { text: string; truncated: boolean } {
   const marker = result.timedOut ? '[timed out]' : `[exit code: ${result.exitCode ?? 'null'}]`;
-  const parts = [marker];
-  if (result.stdout !== '') parts.push('stdout:\n' + result.stdout);
-  if (result.stderr !== '') parts.push('stderr:\n' + result.stderr);
+  const parts: string[] = [marker];
+  let truncated = false;
+  let remaining = MODEL_EXEC_MAX_BYTES;
+
+  if (result.stdout !== '') {
+    const out = truncateUtf8(result.stdout, remaining);
+    remaining = Math.max(0, remaining - out.keptBytes);
+    if (out.truncated) truncated = true;
+    parts.push(
+      'stdout:\n' +
+        out.text +
+        (out.truncated ? `\n...[stdout truncated: kept ${out.keptBytes}/${out.originalBytes} bytes]` : ''),
+    );
+  }
+  if (result.stderr !== '') {
+    const budget = Math.max(2048, remaining);
+    const err = truncateUtf8(result.stderr, budget);
+    if (err.truncated) truncated = true;
+    parts.push(
+      'stderr:\n' +
+        err.text +
+        (err.truncated ? `\n...[stderr truncated: kept ${err.keptBytes}/${err.originalBytes} bytes]` : ''),
+    );
+  }
   if (result.error !== undefined) parts.push('error: ' + result.error);
   parts.push(`duration: ${result.durationMs} ms`);
-  return parts.join('\n');
+  return { text: parts.join('\n'), truncated };
 }
 
-function renderClusterResults(results: ClusterResult[]): string {
-  if (results.length === 0) return 'No hosts matched the cluster selector.';
-  return results
-    .map((r) => {
-      const status = r.ok ? 'ok' : r.timedOut ? 'timed out' : 'failed';
-      const head = `### ${r.alias} — ${status} [exit code: ${r.exitCode ?? 'null'}]${r.durationMs !== undefined ? ` (${r.durationMs} ms)` : ''}`;
-      const body: string[] = [head];
-      if (r.error) body.push(`error: ${r.error}`);
-      if (r.stdout) body.push(`stdout:\n${r.stdout}`);
-      if (r.stderr) body.push(`stderr:\n${r.stderr}`);
-      return body.join('\n');
-    })
-    .join('\n\n');
+function renderClusterResultsSlim(results: ClusterResult[]): { text: string; truncated: boolean } {
+  if (results.length === 0) return { text: 'No hosts matched the cluster selector.', truncated: false };
+  let anyTruncated = false;
+  const blocks = results.map((r) => {
+    const status = r.ok ? 'ok' : r.timedOut ? 'timed out' : 'failed';
+    const head = `### ${r.alias} — ${status} [exit code: ${r.exitCode ?? 'null'}]${r.durationMs !== undefined ? ` (${r.durationMs} ms)` : ''}`;
+    const body: string[] = [head];
+    let hostRemaining = MODEL_CLUSTER_HOST_MAX_BYTES;
+    if (r.error) body.push(`error: ${r.error}`);
+    if (r.stdout) {
+      const out = truncateUtf8(r.stdout, hostRemaining);
+      hostRemaining = Math.max(0, hostRemaining - out.keptBytes);
+      if (out.truncated) anyTruncated = true;
+      body.push(
+        `stdout:\n${out.text}${out.truncated ? `\n...[truncated ${out.keptBytes}/${out.originalBytes} bytes]` : ''}`,
+      );
+    }
+    if (r.stderr) {
+      const err = truncateUtf8(r.stderr, Math.max(1024, hostRemaining));
+      if (err.truncated) anyTruncated = true;
+      body.push(
+        `stderr:\n${err.text}${err.truncated ? `\n...[truncated ${err.keptBytes}/${err.originalBytes} bytes]` : ''}`,
+      );
+    }
+    return body.join('\n');
+  });
+
+  const joined = blocks.join('\n\n');
+  const capped = truncateUtf8(joined, MODEL_CLUSTER_TOTAL_MAX_BYTES);
+  if (capped.truncated) {
+    anyTruncated = true;
+    return {
+      text: `${capped.text}\n\n...[cluster output truncated at ${capped.keptBytes}/${capped.originalBytes} bytes]`,
+      truncated: true,
+    };
+  }
+  return { text: joined, truncated: anyTruncated };
 }
 
-export async function handleSshToolAction(
+export async function handleSshQueryAction(
   service: SshToolService,
-  args: SshToolActionArgs,
+  args: SshQueryActionArgs,
   projectKey: string = GLOBAL_PROJECT_KEY,
-): Promise<{ text: string; data: unknown }> {
+  signal?: AbortSignal,
+): Promise<ModelActionResult> {
   switch (args.action) {
     case 'list_hosts': {
       const hosts = service.listHosts(projectKey, args.query);
-      return { text: renderHostsTable(hosts), data: { hosts, projectKey } };
+      return {
+        text: renderHostsTable(hosts),
+        summary: { action: 'list_hosts', count: hosts.length, projectKey },
+      };
     }
+    case 'ls': {
+      if (!args.alias) {
+        throw new SshToolError('INVALID_ARGS', 'action "ls" requires "alias".');
+      }
+      const remotePath = args.remote_path?.trim() || '/';
+      const res = await service.lsDetailed(args.alias, remotePath, {
+        projectKey,
+        actor: 'agent',
+        maxEntries: MODEL_LS_MAX_ENTRIES,
+      });
+      const lines =
+        res.entries.length === 0
+          ? `(empty directory: ${res.path})`
+          : res.entries
+              .map(
+                (e) =>
+                  `${e.type === 'dir' ? 'd' : e.type === 'file' ? '-' : '?'}${e.isSymlink ? '@' : ' '} ${String(e.size).padStart(10)} ${e.name}`,
+              )
+              .join('\n');
+      const footer = res.truncated
+        ? `\n... (showing ${res.entries.length} of ${res.total} entries; refine path or use open_ssh_console SFTP tab)`
+        : '';
+      return {
+        text: `${args.alias}:${res.path}\n${lines}${footer}`,
+        summary: {
+          action: 'ls',
+          alias: args.alias,
+          path: res.path,
+          count: res.entries.length,
+          total: res.total,
+          truncated: res.truncated,
+        },
+      };
+    }
+    case 'test': {
+      if (!args.alias) {
+        throw new SshToolError('INVALID_ARGS', 'action "test" requires "alias".');
+      }
+      const res = await service.testHost(args.alias, projectKey, 'agent');
+      return {
+        text: res.ok
+          ? `Host '${args.alias}' reachable (${res.latencyMs ?? 0} ms).`
+          : `Host '${args.alias}' connection failed: ${res.error ?? 'unknown error'}`,
+        summary: { action: 'test', alias: args.alias, ok: res.ok, latencyMs: res.latencyMs },
+      };
+    }
+    case 'tunnel_list': {
+      const tunnels = service.listTunnels(projectKey);
+      const text =
+        tunnels.length === 0
+          ? 'No active SSH port-forward tunnels authorized for this project.'
+          : tunnels
+              .map((t) => `${t.id} | ${t.alias} | 127.0.0.1:${t.localPort} -> ${t.remoteHost}:${t.remotePort} [${t.state}]`)
+              .join('\n');
+      return {
+        text,
+        summary: { action: 'tunnel_list', count: tunnels.length },
+      };
+    }
+    case 'exec_readonly': {
+      if (!args.alias || !args.command) {
+        throw new SshToolError('INVALID_ARGS', 'action "exec_readonly" requires both "alias" and "command".');
+      }
+      const res = await service.exec(args.alias, args.command, {
+        projectKey,
+        actor: 'agent',
+        timeoutMs: args.timeout_ms,
+        signal,
+        forceReadOnly: true,
+      });
+      const rendered = renderExecResultSlim(res);
+      return {
+        text: rendered.text,
+        summary: {
+          action: 'exec_readonly',
+          alias: args.alias,
+          success: res.success,
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          durationMs: res.durationMs,
+          truncated: rendered.truncated,
+        },
+      };
+    }
+    case 'cluster_readonly': {
+      if (!args.command) {
+        throw new SshToolError(
+          'INVALID_ARGS',
+          'action "cluster_readonly" requires "command" and at least one of aliases / environment / tags.',
+        );
+      }
+      const results = await service.cluster({
+        command: args.command,
+        aliases: args.aliases,
+        environment: args.environment,
+        tags: args.tags,
+        timeoutMs: args.timeout_ms,
+        maxWorkers: args.max_workers,
+        projectKey,
+        actor: 'agent',
+        signal,
+        forceReadOnly: true,
+      });
+      const rendered = renderClusterResultsSlim(results);
+      const succeeded = results.filter((r) => r.ok).length;
+      return {
+        text: rendered.text,
+        summary: {
+          action: 'cluster_readonly',
+          total: results.length,
+          succeeded,
+          failed: results.length - succeeded,
+          truncated: rendered.truncated,
+        },
+      };
+    }
+    default:
+      throw new SshToolError('INVALID_ARGS', `Unknown ssh_query action: ${String((args as { action?: unknown }).action)}`);
+  }
+}
+
+export async function handleSshExecuteAction(
+  service: SshToolService,
+  args: SshExecuteActionArgs,
+  projectKey: string = GLOBAL_PROJECT_KEY,
+  signal?: AbortSignal,
+): Promise<ModelActionResult> {
+  switch (args.action) {
     case 'exec': {
       if (!args.alias || !args.command) {
         throw new SshToolError('INVALID_ARGS', 'action "exec" requires both "alias" and "command".');
@@ -601,12 +1282,28 @@ export async function handleSshToolAction(
         actor: 'agent',
         timeoutMs: args.timeout_ms,
         challengeId: args.challenge_id,
+        signal,
       });
-      return { text: renderExecResult(res), data: res };
+      const rendered = renderExecResultSlim(res);
+      return {
+        text: rendered.text,
+        summary: {
+          action: 'exec',
+          alias: args.alias,
+          success: res.success,
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          durationMs: res.durationMs,
+          truncated: rendered.truncated,
+        },
+      };
     }
     case 'cluster': {
       if (!args.command) {
-        throw new SshToolError('INVALID_ARGS', 'action "cluster" requires "command" and at least one of aliases / environment / tags.');
+        throw new SshToolError(
+          'INVALID_ARGS',
+          'action "cluster" requires "command" and at least one of aliases / environment / tags.',
+        );
       }
       const results = await service.cluster({
         command: args.command,
@@ -618,8 +1315,20 @@ export async function handleSshToolAction(
         projectKey,
         actor: 'agent',
         challengeId: args.challenge_id,
+        signal,
       });
-      return { text: renderClusterResults(results), data: { results } };
+      const rendered = renderClusterResultsSlim(results);
+      const succeeded = results.filter((r) => r.ok).length;
+      return {
+        text: rendered.text,
+        summary: {
+          action: 'cluster',
+          total: results.length,
+          succeeded,
+          failed: results.length - succeeded,
+          truncated: rendered.truncated,
+        },
+      };
     }
     case 'upload': {
       if (!args.alias || !args.local_path || !args.remote_path) {
@@ -632,7 +1341,7 @@ export async function handleSshToolAction(
       });
       return {
         text: `Uploaded ${res.files} file(s) (${res.bytes} bytes) from ${args.local_path} to ${args.alias}:${args.remote_path}`,
-        data: res,
+        summary: { action: 'upload', alias: args.alias, files: res.files, bytes: res.bytes },
       };
     }
     case 'download': {
@@ -645,32 +1354,13 @@ export async function handleSshToolAction(
       });
       return {
         text: `Downloaded ${res.bytes} bytes from ${args.alias}:${args.remote_path} to ${args.local_path}`,
-        data: res,
+        summary: { action: 'download', alias: args.alias, bytes: res.bytes },
       };
-    }
-    case 'ls': {
-      if (!args.alias) {
-        throw new SshToolError('INVALID_ARGS', 'action "ls" requires "alias".');
-      }
-      const remotePath = args.remote_path?.trim() || '/';
-      const entries = await service.ls(args.alias, remotePath, { projectKey, actor: 'agent' });
-      const lines =
-        entries.length === 0
-          ? `(empty directory: ${remotePath})`
-          : entries.map((e) => `${e.type === 'dir' ? 'd' : e.type === 'file' ? '-' : '?'} ${String(e.size).padStart(10)} ${e.name}`).join('\n');
-      return { text: `${args.alias}:${remotePath}\n${lines}`, data: { path: remotePath, entries } };
     }
     case 'tunnel': {
       const sub = args.tunnel_action ?? 'list';
       if (sub === 'list') {
-        const tunnels = service.engine.listTunnels();
-        const text =
-          tunnels.length === 0
-            ? 'No active SSH port-forward tunnels.'
-            : tunnels
-                .map((t) => `${t.id} | ${t.alias} | 127.0.0.1:${t.localPort} -> ${t.remoteHost}:${t.remotePort} [${t.state}]`)
-                .join('\n');
-        return { text, data: { tunnels } };
+        return handleSshQueryAction(service, { action: 'tunnel_list' }, projectKey, signal);
       }
       if (sub === 'start') {
         if (!args.alias || !args.remote_port) {
@@ -685,7 +1375,14 @@ export async function handleSshToolAction(
         });
         return {
           text: `Tunnel ${info.id} started: 127.0.0.1:${info.localPort} -> ${info.alias} (${info.remoteHost}:${info.remotePort})`,
-          data: info,
+          summary: {
+            action: 'tunnel_start',
+            id: info.id,
+            alias: info.alias,
+            localPort: info.localPort,
+            remoteHost: info.remoteHost,
+            remotePort: info.remotePort,
+          },
         };
       }
       if (sub === 'stop') {
@@ -695,24 +1392,34 @@ export async function handleSshToolAction(
         const stopped = service.stopTunnel(args.tunnel_id, projectKey, 'agent');
         return {
           text: stopped ? `Tunnel ${args.tunnel_id} stopped.` : `Tunnel ${args.tunnel_id} not found.`,
-          data: { stopped, tunnel_id: args.tunnel_id },
+          summary: { action: 'tunnel_stop', tunnel_id: args.tunnel_id, stopped },
         };
       }
       throw new SshToolError('INVALID_ARGS', `Unknown tunnel_action: ${String(sub)}`);
     }
-    case 'test': {
-      if (!args.alias) {
-        throw new SshToolError('INVALID_ARGS', 'action "test" requires "alias".');
-      }
-      const res = await service.testHost(args.alias, projectKey, 'agent');
-      return {
-        text: res.ok
-          ? `Host '${args.alias}' reachable (${res.latencyMs ?? 0} ms).`
-          : `Host '${args.alias}' connection failed: ${res.error ?? 'unknown error'}`,
-        data: res,
-      };
-    }
     default:
-      throw new SshToolError('INVALID_ARGS', `Unknown action: ${String((args as { action?: unknown }).action)}`);
+      throw new SshToolError('INVALID_ARGS', `Unknown ssh_execute action: ${String((args as { action?: unknown }).action)}`);
   }
+}
+
+/** Unified backward-compatible dispatcher delegating to `handleSshQueryAction` / `handleSshExecuteAction`. */
+export async function handleSshToolAction(
+  service: SshToolService,
+  args: SshToolActionArgs,
+  projectKey: string = GLOBAL_PROJECT_KEY,
+  signal?: AbortSignal,
+): Promise<{ text: string; data: unknown }> {
+  if (
+    args.action === 'list_hosts' ||
+    args.action === 'ls' ||
+    args.action === 'test' ||
+    args.action === 'tunnel_list' ||
+    args.action === 'exec_readonly' ||
+    args.action === 'cluster_readonly'
+  ) {
+    const res = await handleSshQueryAction(service, args as SshQueryActionArgs, projectKey, signal);
+    return { text: res.text, data: res.summary };
+  }
+  const res = await handleSshExecuteAction(service, args as SshExecuteActionArgs, projectKey, signal);
+  return { text: res.text, data: res.summary };
 }

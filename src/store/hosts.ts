@@ -5,13 +5,16 @@
  */
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import type {
+  HostKeyPolicy,
   HostPayload,
   ImportConfigResult,
   ImportSkipBlock,
   SshAuthKind,
+  SshHostAuth,
   SshHostEntry,
   SshHostSummary,
   SshKeyEntry,
@@ -31,6 +34,64 @@ import {
 } from './vault.js';
 
 const ALIAS_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_HOSTNAME_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_USERNAME_RE = /^[A-Za-z0-9._@-]+$/;
+const SAFE_KEY_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+export function isSafeAlias(alias: string): boolean {
+  if (!alias || alias.length > 128) return false;
+  if (alias.startsWith('-')) return false;
+  return ALIAS_RE.test(alias);
+}
+
+export function isSafeHostname(host: string): boolean {
+  if (!host || host.length > 253) return false;
+  if (isIP(host) !== 0) return true;
+  if (host.startsWith('-') || host.includes('..')) return false;
+  return SAFE_HOSTNAME_RE.test(host);
+}
+
+export function isSafeUsername(user: string): boolean {
+  if (!user || user.length > 128) return false;
+  if (user.startsWith('-')) return false;
+  return SAFE_USERNAME_RE.test(user);
+}
+
+export function normalizeHostKeyPolicy(policy?: unknown): HostKeyPolicy {
+  if (policy === 'strict' || policy === 'off' || policy === 'tofu') return policy;
+  return 'tofu';
+}
+
+function isSafeProxyJumpToken(spec: string): boolean {
+  if (!spec || spec.length > 320 || /[\s;&|`$<>\\'"\r\n\0]/.test(spec)) return false;
+  if (isSafeAlias(spec)) return true;
+  const at = spec.lastIndexOf('@');
+  const user = at >= 0 ? spec.slice(0, at) : undefined;
+  const rest = at >= 0 ? spec.slice(at + 1) : spec;
+  if (user !== undefined && !isSafeUsername(user)) return false;
+  let host = rest;
+  let portText: string | undefined;
+  if (rest.startsWith('[')) {
+    const end = rest.indexOf(']');
+    if (end < 0) return false;
+    host = rest.slice(1, end);
+    const tail = rest.slice(end + 1);
+    if (tail.startsWith(':')) portText = tail.slice(1);
+    else if (tail !== '') return false;
+  } else {
+    const colon = rest.indexOf(':');
+    if (colon >= 0) {
+      host = rest.slice(0, colon);
+      portText = rest.slice(colon + 1);
+    }
+  }
+  if (!isSafeHostname(host)) return false;
+  if (portText !== undefined) {
+    const p = Number(portText);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+  }
+  return true;
+}
 
 interface PersistedHostAuth {
   kind: SshAuthKind;
@@ -121,10 +182,19 @@ export class HostStore {
   private hosts = new Map<string, SshHostEntry>();
   private keys = new Map<string, SshKeyEntry>();
   private loaded = false;
+  private onHostsAffected?: (aliases: string[]) => void;
 
   constructor(dataDir: string, vault: SecretVault) {
     this.filePath = path.join(dataDir, 'hosts.json');
     this.vault = vault;
+  }
+
+  get storeFilePath(): string {
+    return this.filePath;
+  }
+
+  setOnHostsAffected(cb: ((aliases: string[]) => void) | undefined): void {
+    this.onHostsAffected = cb;
   }
 
   private ensureLoaded(): void {
@@ -212,6 +282,7 @@ export class HostStore {
         tags: Array.isArray(h.tags) ? h.tags : [],
         ...(h.location !== undefined ? { location: h.location } : {}),
         ...(h.forwardAgent === true ? { forwardAgent: true } : {}),
+        ...(h.hostKeyPolicy ? { hostKeyPolicy: normalizeHostKeyPolicy(h.hostKeyPolicy) } : {}),
         createdAt: h.createdAt || Date.now(),
         updatedAt: h.updatedAt || Date.now(),
       };
@@ -295,9 +366,45 @@ export class HostStore {
     return this.hosts.get(alias);
   }
 
+  /**
+   * Dynamically resolve effective authentication credentials for a host entry.
+   * When `managedKeyId` is bound, always resolves live from the managed key store so
+   * key rotations/passphrase changes take effect immediately without stale copies.
+   */
+  resolveEffectiveAuth(entry: SshHostEntry): SshHostAuth {
+    this.ensureLoaded();
+    if (entry.auth.kind === 'key' && entry.auth.managedKeyId) {
+      const managed = this.keys.get(entry.auth.managedKeyId);
+      if (!managed) {
+        throw new Error(
+          `Managed key '${entry.auth.managedKeyId}' referenced by host '${entry.alias}' was not found`,
+        );
+      }
+      const out: SshHostAuth = {
+        kind: 'key',
+        managedKeyId: managed.id,
+      };
+      if (managed.source === 'inline') {
+        out.privateKey = managed.privateKey;
+      } else {
+        out.keyPath = managed.path;
+      }
+      if (managed.passphrase !== undefined && managed.passphrase !== '') {
+        out.passphrase = managed.passphrase;
+      }
+      return out;
+    }
+    return entry.auth;
+  }
+
   isKeyReady(entry: SshHostEntry): boolean {
     if (entry.auth.kind === 'password') return Boolean(entry.auth.password);
     if (entry.auth.kind === 'agent') return true;
+    if (entry.auth.managedKeyId) {
+      const managed = this.keys.get(entry.auth.managedKeyId);
+      if (!managed) return false;
+      return managed.source === 'inline' ? Boolean(managed.privateKey?.trim()) : fileExistsSafe(managed.path);
+    }
     if (entry.auth.privateKey && entry.auth.privateKey.trim() !== '') return true;
     return fileExistsSafe(entry.auth.keyPath);
   }
@@ -313,6 +420,7 @@ export class HostStore {
       proxyJump: [...entry.proxyJump],
       proxyCommandConfigured: entry.proxyCommand !== undefined,
       forwardAgent: entry.forwardAgent === true,
+      hostKeyPolicy: normalizeHostKeyPolicy(entry.hostKeyPolicy),
       ...(entry.description !== undefined ? { description: entry.description } : {}),
       ...(entry.environment !== undefined ? { environment: entry.environment } : {}),
       tags: [...entry.tags],
@@ -323,36 +431,61 @@ export class HostStore {
   }
 
   panelSummarize(entry: SshHostEntry): SshPanelHostSummary {
+    const managed = entry.auth.kind === 'key' && entry.auth.managedKeyId ? this.keys.get(entry.auth.managedKeyId) : undefined;
+    const effectiveKeyPath = managed ? (managed.source === 'path' ? managed.path : undefined) : entry.auth.keyPath;
+    const hasPrivateKey = managed ? Boolean(managed.source === 'inline' && managed.privateKey) : Boolean(entry.auth.privateKey);
+    const hasPassphrase = managed ? Boolean(managed.passphrase) : Boolean(entry.auth.passphrase);
     return {
       ...this.summarize(entry),
-      ...(entry.auth.keyPath !== undefined ? { keyPath: entry.auth.keyPath } : {}),
+      ...(effectiveKeyPath !== undefined ? { keyPath: effectiveKeyPath } : {}),
       ...(entry.auth.managedKeyId !== undefined ? { managedKeyId: entry.auth.managedKeyId } : {}),
       ...(entry.auth.agentPath !== undefined ? { agentPath: entry.auth.agentPath } : {}),
       ...(entry.proxyCommand !== undefined ? { proxyCommand: entry.proxyCommand } : {}),
       hasPassword: Boolean(entry.auth.password),
-      hasPassphrase: Boolean(entry.auth.passphrase),
-      hasPrivateKey: Boolean(entry.auth.privateKey),
+      hasPassphrase,
+      hasPrivateKey,
     };
   }
 
-  private validateHostFields(alias: string, host: string, port: number, user: string, proxyJump: string[], proxyCommand?: string): void {
-    if (!alias || !ALIAS_RE.test(alias)) {
-      throw new Error(`Invalid alias '${alias}': use letters, digits, '.', '_', or '-'`);
+  private validateHostFields(
+    alias: string,
+    host: string,
+    port: number,
+    user: string,
+    proxyJump: string[],
+    proxyCommand?: string,
+  ): void {
+    if (!isSafeAlias(alias)) {
+      throw new Error(
+        `Invalid alias '${alias}': must not start with '-' and may only use letters, digits, '.', '_', or '-'`,
+      );
     }
-    if (!host || host.trim() === '' || /\s/.test(host)) {
-      throw new Error('Host address is required and must not contain whitespace');
+    if (!isSafeHostname(host)) {
+      throw new Error(
+        `Invalid host address '${host}': must be a valid hostname, IPv4, or IPv6 address without shell metacharacters or whitespace`,
+      );
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error('Port must be an integer between 1 and 65535');
     }
-    if (!user || user.trim() === '' || /\s/.test(user)) {
-      throw new Error('Username is required and must not contain whitespace');
+    if (!isSafeUsername(user)) {
+      throw new Error(
+        `Invalid username '${user}': must not start with '-' and may only use [a-zA-Z0-9._@-]`,
+      );
+    }
+    if (proxyCommand !== undefined && /[\r\n\0]/.test(proxyCommand)) {
+      throw new Error('proxyCommand must not contain newline or NUL control characters');
     }
     if (proxyJump.length > 0 && proxyCommand !== undefined) {
       throw new Error('proxyJump and proxyCommand cannot be combined on the same host');
     }
     if (proxyJump.includes(alias)) {
       throw new Error(`proxyJump for '${alias}' cannot reference itself`);
+    }
+    for (const hop of proxyJump) {
+      if (!isSafeProxyJumpToken(hop)) {
+        throw new Error(`Invalid proxyJump hop '${hop}': must be a valid alias or [user@]host[:port]`);
+      }
     }
   }
 
@@ -382,53 +515,60 @@ export class HostStore {
     }
 
     // kind === 'key'
-    const managedKeyId =
-      payloadAuth && 'managedKeyId' in payloadAuth
-        ? payloadAuth.managedKeyId?.trim() || undefined
-        : existing?.kind === 'key'
-          ? existing.managedKeyId
-          : undefined;
+    const hasManagedKeyField = Boolean(payloadAuth && 'managedKeyId' in payloadAuth);
+    const managedKeyId = hasManagedKeyField
+      ? typeof payloadAuth?.managedKeyId === 'string' && payloadAuth.managedKeyId.trim() !== ''
+        ? payloadAuth.managedKeyId.trim()
+        : undefined
+      : existing?.kind === 'key'
+        ? existing.managedKeyId
+        : undefined;
 
     if (managedKeyId) {
       const managed = this.keys.get(managedKeyId);
       if (!managed) throw new Error(`Managed key '${managedKeyId}' not found`);
-      const out: SshHostEntry['auth'] = {
+      // Store reference only; credentials resolve dynamically in resolveEffectiveAuth()
+      return {
         kind: 'key',
         managedKeyId: managed.id,
       };
-      if (managed.source === 'inline') {
-        out.privateKey = managed.privateKey;
-      } else {
-        out.keyPath = managed.path;
-      }
-      if (managed.passphrase) out.passphrase = managed.passphrase;
-      return out;
     }
 
+    const wasManaged = Boolean(existing?.kind === 'key' && existing.managedKeyId);
+    const existingInlineKey = !wasManaged && existing?.kind === 'key' ? existing.privateKey : undefined;
+    const existingKeyPath = !wasManaged && existing?.kind === 'key' ? existing.keyPath : undefined;
+
+    const explicitPrivateKey =
+      typeof payloadAuth?.privateKey === 'string' && payloadAuth.privateKey.trim() !== ''
+        ? payloadAuth.privateKey.trim()
+        : undefined;
+    const explicitKeyPath =
+      typeof payloadAuth?.keyPath === 'string' && payloadAuth.keyPath.trim() !== ''
+        ? payloadAuth.keyPath.trim()
+        : undefined;
+
     const privateKey =
-      payloadAuth?.privateKey !== undefined && payloadAuth.privateKey.trim() !== ''
-        ? payloadAuth.privateKey
-        : payloadAuth?.keyPath !== undefined && payloadAuth.keyPath.trim() !== ''
-          ? undefined
-          : existing?.kind === 'key'
-            ? existing.privateKey
-            : undefined;
+      payloadAuth?.privateKey === null
+        ? undefined
+        : explicitPrivateKey !== undefined
+          ? explicitPrivateKey
+          : explicitKeyPath !== undefined
+            ? undefined
+            : existingInlineKey;
 
     const keyPath =
       privateKey !== undefined
         ? undefined
-        : payloadAuth?.keyPath !== undefined && payloadAuth.keyPath.trim() !== ''
-          ? payloadAuth.keyPath.trim()
-          : existing?.kind === 'key'
-            ? existing.keyPath
-            : '~/.ssh/id_ed25519';
+        : explicitKeyPath !== undefined
+          ? explicitKeyPath
+          : existingKeyPath ?? (existing && !wasManaged ? undefined : '~/.ssh/id_ed25519');
 
     const passphrase =
-      payloadAuth?.passphrase !== undefined
-        ? payloadAuth.passphrase === ''
+      payloadAuth && 'passphrase' in payloadAuth
+        ? payloadAuth.passphrase === null || payloadAuth.passphrase === ''
           ? undefined
           : payloadAuth.passphrase
-        : existing?.kind === 'key'
+        : !wasManaged && existing?.kind === 'key'
           ? existing.passphrase
           : undefined;
 
@@ -454,6 +594,7 @@ export class HostStore {
     this.validateHostFields(alias, host, port, user, proxyJump, proxyCommand);
 
     const auth = this.resolveAuthPayload(payload.auth);
+    const hostKeyPolicy = normalizeHostKeyPolicy(payload.hostKeyPolicy);
     const now = Date.now();
     const entry: SshHostEntry = {
       alias,
@@ -468,6 +609,7 @@ export class HostStore {
       tags: normalizeTags(payload.tags),
       ...(payload.location?.trim() ? { location: payload.location.trim() } : {}),
       ...(payload.forwardAgent === true ? { forwardAgent: true } : {}),
+      hostKeyPolicy,
       createdAt: now,
       updatedAt: now,
     };
@@ -491,6 +633,10 @@ export class HostStore {
 
     const auth = payload.auth ? this.resolveAuthPayload(payload.auth, existing.auth) : existing.auth;
     const forwardAgent = payload.forwardAgent !== undefined ? payload.forwardAgent === true : existing.forwardAgent === true;
+    const hostKeyPolicy =
+      payload.hostKeyPolicy !== undefined
+        ? normalizeHostKeyPolicy(payload.hostKeyPolicy)
+        : normalizeHostKeyPolicy(existing.hostKeyPolicy);
 
     const connectionChanged =
       host !== existing.host ||
@@ -499,7 +645,8 @@ export class HostStore {
       JSON.stringify(auth) !== JSON.stringify(existing.auth) ||
       JSON.stringify(proxyJump) !== JSON.stringify(existing.proxyJump) ||
       proxyCommand !== existing.proxyCommand ||
-      forwardAgent !== (existing.forwardAgent === true);
+      forwardAgent !== (existing.forwardAgent === true) ||
+      hostKeyPolicy !== normalizeHostKeyPolicy(existing.hostKeyPolicy);
 
     const entry: SshHostEntry = {
       alias,
@@ -532,6 +679,7 @@ export class HostStore {
           ? { location: existing.location }
           : {}),
       ...(forwardAgent ? { forwardAgent: true } : {}),
+      hostKeyPolicy,
       createdAt: existing.createdAt,
       updatedAt: Date.now(),
     };
@@ -678,14 +826,40 @@ export class HostStore {
 
     this.keys.set(id, updated);
     this.save();
-    return this.summarizeKey(updated, [...this.hosts.values()]);
+    const summary = this.summarizeKey(updated, [...this.hosts.values()]);
+    if (summary.usedBy.length > 0) {
+      this.onHostsAffected?.(summary.usedBy);
+    }
+    return summary;
   }
 
-  deleteKey(id: string): boolean {
+  deleteKey(id: string, options?: { force?: boolean }): boolean {
     this.ensureLoaded();
-    if (!this.keys.has(id)) return false;
+    const existing = this.keys.get(id);
+    if (!existing) return false;
+
+    const allHosts = [...this.hosts.values()];
+    const boundHosts = allHosts.filter((h) => h.auth.kind === 'key' && h.auth.managedKeyId === id);
+    const affectedAliases = this.summarizeKey(existing, allHosts).usedBy;
+
+    if (boundHosts.length > 0 && options?.force !== true) {
+      throw new Error(
+        `Managed key '${existing.name}' is still referenced by host(s): ${boundHosts.map((h) => h.alias).join(', ')}. Unbind them first or use force delete.`,
+      );
+    }
+
+    if (boundHosts.length > 0) {
+      for (const h of boundHosts) {
+        const nextAuth: SshHostAuth = { kind: 'key', keyPath: '~/.ssh/id_ed25519' };
+        this.hosts.set(h.alias, { ...h, auth: nextAuth, updatedAt: Date.now() });
+      }
+    }
+
     this.keys.delete(id);
     this.save();
+    if (affectedAliases.length > 0) {
+      this.onHostsAffected?.(affectedAliases);
+    }
     return true;
   }
 
@@ -700,6 +874,8 @@ export class HostStore {
     const { blocks, skipped: rawSkipped } = readSshConfigBlocks(configPath);
     const skipped: ImportSkipBlock[] = [...rawSkipped];
     const imported: SshPanelHostSummary[] = [];
+    const proxyCommandAliases: string[] = [];
+    const forwardAgentAliases: string[] = [];
 
     for (const block of blocks) {
       const firstPattern = block.pattern.trim().split(/\s+/)[0] ?? '';
@@ -707,7 +883,7 @@ export class HostStore {
         skipped.push({ name: block.pattern, reason: 'wildcard' });
         continue;
       }
-      if (!ALIAS_RE.test(firstPattern)) {
+      if (!isSafeAlias(firstPattern)) {
         skipped.push({ name: firstPattern, reason: 'invalid', detail: 'unsupported alias characters' });
         continue;
       }
@@ -716,14 +892,10 @@ export class HostStore {
         continue;
       }
 
-      const hostName = block.props['hostname'] ?? firstPattern;
+      const hostName = (block.props['hostname'] ?? firstPattern).trim();
       const portRaw = block.props['port'];
       const port = portRaw ? Number(portRaw) : 22;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        skipped.push({ name: firstPattern, reason: 'invalid', detail: `invalid port '${portRaw}'` });
-        continue;
-      }
-      const user = block.props['user'] ?? process.env['USER'] ?? process.env['USERNAME'] ?? 'root';
+      const user = (block.props['user'] ?? process.env['USER'] ?? process.env['USERNAME'] ?? 'root').trim();
       const identityFile = block.props['identityfile'];
       const identityAgent = normalizeAgentPath(block.props['identityagent']);
       const forwardAgent = parseForwardAgent(block.props['forwardagent']);
@@ -737,8 +909,14 @@ export class HostStore {
           : [];
       const proxyCommand = normalizeProxyCommand(block.props['proxycommand']);
 
-      if (proxyJump.length > 0 && proxyCommand !== undefined) {
-        skipped.push({ name: firstPattern, reason: 'invalid', detail: 'both ProxyJump and ProxyCommand present' });
+      try {
+        this.validateHostFields(firstPattern, hostName, port, user, proxyJump, proxyCommand);
+      } catch (err) {
+        skipped.push({
+          name: firstPattern,
+          reason: 'invalid',
+          detail: err instanceof Error ? err.message : String(err),
+        });
         continue;
       }
 
@@ -762,15 +940,26 @@ export class HostStore {
         ...(proxyCommand !== undefined ? { proxyCommand } : {}),
         tags: ['imported'],
         ...(forwardAgent ? { forwardAgent: true } : {}),
+        hostKeyPolicy: 'tofu',
         createdAt: now,
         updatedAt: now,
       };
       this.hosts.set(firstPattern, entry);
+      if (proxyCommand !== undefined) proxyCommandAliases.push(firstPattern);
+      if (forwardAgent) forwardAgentAliases.push(firstPattern);
       imported.push(this.panelSummarize(entry));
     }
 
     if (imported.length > 0) this.save();
-    return { imported, skipped, configPath };
+    return {
+      imported,
+      skipped,
+      configPath,
+      securityWarnings: {
+        proxyCommandAliases,
+        forwardAgentAliases,
+      },
+    };
   }
 
   // --- Encrypted Backup Export / Import ---
@@ -786,31 +975,189 @@ export class HostStore {
     );
   }
 
-  importEncrypted(bundle: unknown, passphrase: string, overwrite = false): { importedHosts: number; importedKeys: number; skippedHosts: string[] } {
+  importEncrypted(
+    bundle: unknown,
+    passphrase: string,
+    overwrite = false,
+  ): { importedHosts: number; importedKeys: number; skippedHosts: string[] } {
     this.ensureLoaded();
-    const decoded = decryptExportBundle<{ hosts?: SshHostEntry[]; keys?: SshKeyEntry[] }>(bundle, passphrase);
+    const decoded = decryptExportBundle<unknown>(bundle, passphrase);
+    if (typeof decoded !== 'object' || decoded === null) {
+      throw new Error('Decrypted backup payload must be an object');
+    }
+    const obj = decoded as Record<string, unknown>;
+    if (obj.keys !== undefined && !Array.isArray(obj.keys)) {
+      throw new Error('Decrypted backup "keys" field must be an array');
+    }
+    if (obj.hosts !== undefined && !Array.isArray(obj.hosts)) {
+      throw new Error('Decrypted backup "hosts" field must be an array');
+    }
+
+    const now = Date.now();
+    const validatedKeys: SshKeyEntry[] = [];
+    for (const rawKey of (obj.keys as unknown[] | undefined) ?? []) {
+      if (typeof rawKey !== 'object' || rawKey === null) {
+        throw new Error('Invalid managed key entry in backup bundle');
+      }
+      const k = rawKey as Record<string, unknown>;
+      const id = typeof k.id === 'string' ? k.id.trim() : '';
+      const name = typeof k.name === 'string' ? k.name.trim() : '';
+      const source = k.source;
+      if (!id || !SAFE_KEY_ID_RE.test(id)) {
+        throw new Error(`Invalid managed key ID '${id}' in backup bundle`);
+      }
+      if (!name) {
+        throw new Error(`Managed key '${id}' is missing a valid name`);
+      }
+      if (source !== 'path' && source !== 'inline') {
+        throw new Error(`Managed key '${id}' has invalid source '${String(source)}'`);
+      }
+      if (source === 'path') {
+        const keyPath = typeof k.path === 'string' ? k.path.trim() : '';
+        if (!keyPath || keyPath.includes('\0')) {
+          throw new Error(`Managed key '${id}' has invalid path`);
+        }
+        validatedKeys.push({
+          id,
+          name,
+          source: 'path',
+          path: keyPath,
+          ...(typeof k.passphrase === 'string' && k.passphrase !== '' ? { passphrase: k.passphrase } : {}),
+          ...(typeof k.note === 'string' && k.note.trim() !== '' ? { note: k.note.trim() } : {}),
+          createdAt: typeof k.createdAt === 'number' && Number.isFinite(k.createdAt) ? k.createdAt : now,
+          updatedAt: now,
+        });
+      } else {
+        const privateKey = typeof k.privateKey === 'string' ? k.privateKey.trim() : '';
+        if (!privateKey) {
+          throw new Error(`Inline managed key '${id}' is missing privateKey content`);
+        }
+        validatedKeys.push({
+          id,
+          name,
+          source: 'inline',
+          privateKey,
+          ...(typeof k.passphrase === 'string' && k.passphrase !== '' ? { passphrase: k.passphrase } : {}),
+          ...(typeof k.note === 'string' && k.note.trim() !== '' ? { note: k.note.trim() } : {}),
+          createdAt: typeof k.createdAt === 'number' && Number.isFinite(k.createdAt) ? k.createdAt : now,
+          updatedAt: now,
+        });
+      }
+    }
+
+    const validatedHosts: SshHostEntry[] = [];
+    for (const rawHost of (obj.hosts as unknown[] | undefined) ?? []) {
+      if (typeof rawHost !== 'object' || rawHost === null) {
+        throw new Error('Invalid host entry in backup bundle');
+      }
+      const h = rawHost as Record<string, unknown>;
+      const alias = typeof h.alias === 'string' ? h.alias.trim() : '';
+      const host = typeof h.host === 'string' ? h.host.trim() : '';
+      const port = typeof h.port === 'number' ? h.port : 22;
+      const user = typeof h.user === 'string' ? h.user.trim() : '';
+      const proxyJump = normalizeProxyJump(h.proxyJump as string[] | undefined);
+      const proxyCommand =
+        typeof h.proxyCommand === 'string' ? normalizeProxyCommand(h.proxyCommand) : undefined;
+
+      this.validateHostFields(alias, host, port, user, proxyJump, proxyCommand);
+
+      if (typeof h.auth !== 'object' || h.auth === null) {
+        throw new Error(`Host '${alias}' in backup bundle is missing auth configuration`);
+      }
+      const rawAuth = h.auth as Record<string, unknown>;
+      const authKind = rawAuth.kind;
+      if (authKind !== 'key' && authKind !== 'password' && authKind !== 'agent') {
+        throw new Error(`Host '${alias}' in backup bundle has invalid auth.kind '${String(authKind)}'`);
+      }
+      let cleanAuth: SshHostAuth;
+      if (authKind === 'password') {
+        if (typeof rawAuth.password !== 'string' || rawAuth.password === '') {
+          throw new Error(`Host '${alias}' with password auth is missing password`);
+        }
+        cleanAuth = { kind: 'password', password: rawAuth.password };
+      } else if (authKind === 'agent') {
+        const agentPath = typeof rawAuth.agentPath === 'string' ? normalizeAgentPath(rawAuth.agentPath) : undefined;
+        cleanAuth = { kind: 'agent', ...(agentPath !== undefined ? { agentPath } : {}) };
+      } else {
+        const managedKeyId =
+          typeof rawAuth.managedKeyId === 'string' && rawAuth.managedKeyId.trim() !== ''
+            ? rawAuth.managedKeyId.trim()
+            : undefined;
+        const keyPath =
+          typeof rawAuth.keyPath === 'string' && rawAuth.keyPath.trim() !== '' && !rawAuth.keyPath.includes('\0')
+            ? rawAuth.keyPath.trim()
+            : undefined;
+        const privateKey =
+          typeof rawAuth.privateKey === 'string' && rawAuth.privateKey.trim() !== ''
+            ? rawAuth.privateKey.trim()
+            : undefined;
+        const passphrase =
+          typeof rawAuth.passphrase === 'string' && rawAuth.passphrase !== '' ? rawAuth.passphrase : undefined;
+        if (!managedKeyId && !keyPath && !privateKey) {
+          throw new Error(`Host '${alias}' with key auth must specify managedKeyId, keyPath, or privateKey`);
+        }
+        cleanAuth = {
+          kind: 'key',
+          ...(managedKeyId !== undefined ? { managedKeyId } : {}),
+          ...(keyPath !== undefined ? { keyPath } : {}),
+          ...(privateKey !== undefined ? { privateKey } : {}),
+          ...(passphrase !== undefined ? { passphrase } : {}),
+        };
+      }
+
+      if (
+        h.hostKeyPolicy !== undefined &&
+        h.hostKeyPolicy !== 'tofu' &&
+        h.hostKeyPolicy !== 'strict' &&
+        h.hostKeyPolicy !== 'off'
+      ) {
+        throw new Error(`Host '${alias}' has invalid hostKeyPolicy '${String(h.hostKeyPolicy)}'`);
+      }
+
+      validatedHosts.push({
+        alias,
+        host,
+        port,
+        user,
+        auth: cleanAuth,
+        proxyJump,
+        ...(proxyCommand !== undefined ? { proxyCommand } : {}),
+        ...(typeof h.description === 'string' && h.description.trim() !== '' ? { description: h.description.trim() } : {}),
+        ...(typeof h.environment === 'string' && h.environment.trim() !== '' ? { environment: h.environment.trim() } : {}),
+        tags: normalizeTags(h.tags as string[] | undefined),
+        ...(typeof h.location === 'string' && h.location.trim() !== '' ? { location: h.location.trim() } : {}),
+        ...(h.forwardAgent === true ? { forwardAgent: true } : {}),
+        hostKeyPolicy: normalizeHostKeyPolicy(h.hostKeyPolicy),
+        createdAt: typeof h.createdAt === 'number' && Number.isFinite(h.createdAt) ? h.createdAt : now,
+        updatedAt: now,
+      });
+    }
+
     let importedKeys = 0;
     let importedHosts = 0;
     const skippedHosts: string[] = [];
+    const affectedAliases: string[] = [];
 
-    for (const k of decoded.keys ?? []) {
-      if (!k?.id || !k?.name) continue;
+    for (const k of validatedKeys) {
       if (this.keys.has(k.id) && !overwrite) continue;
-      this.keys.set(k.id, { ...k, updatedAt: Date.now() });
+      this.keys.set(k.id, k);
       importedKeys += 1;
     }
 
-    for (const h of decoded.hosts ?? []) {
-      if (!h?.alias || !h?.host || !h?.user) continue;
+    for (const h of validatedHosts) {
       if (this.hosts.has(h.alias) && !overwrite) {
         skippedHosts.push(h.alias);
         continue;
       }
-      this.hosts.set(h.alias, { ...h, updatedAt: Date.now() });
+      if (this.hosts.has(h.alias)) affectedAliases.push(h.alias);
+      this.hosts.set(h.alias, h);
       importedHosts += 1;
     }
 
-    if (importedHosts > 0 || importedKeys > 0) this.save();
+    if (importedHosts > 0 || importedKeys > 0) {
+      this.save();
+      if (affectedAliases.length > 0) this.onHostsAffected?.(affectedAliases);
+    }
     return { importedHosts, importedKeys, skippedHosts };
   }
 }

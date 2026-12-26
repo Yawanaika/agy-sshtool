@@ -2,30 +2,44 @@
  * Hybrid Project & Global Authorization Store (`grants.json`, mode 0600).
  *
  * Resolution priority (most specific wins):
- * 1. Explicit project -> specific host alias
- * 2. Explicit project -> '*' (all hosts in project)
- * 3. Global '*' -> specific host alias
- * 4. Global default (`globalDefault`, defaults to 'rw' for frictionless out-of-the-box use)
+ * 1. Deepest matching project/ancestor path -> specific host alias
+ * 2. Deepest matching project/ancestor path -> '*' (all hosts in project)
+ * 3. Global '*' project overrides -> specific host alias, then '*'
+ * 4. Fallback:
+ *    - Hosts tagged `environment: 'prod'` (or `'production'`) default to `'none'`
+ *      unless explicitly authorized via a rule in `projects[...]`
+ *    - All other hosts fall back to `globalDefault` (defaults to `'ro'` for new installs;
+ *      existing saved `grants.json` preferences are preserved verbatim)
  */
 import * as path from 'node:path';
+import {
+  GLOBAL_PROJECT_KEY,
+  matchDeepestAncestorKey,
+  normalizeProjectKey as kitNormalizeProjectKey,
+} from 'agy-plugin-kit/mcp';
 import type { GrantLevel, GrantRuleValue, GrantsConfig } from '../protocol.js';
 import { readJson, writeJsonAtomic } from './io.js';
 
-export const GLOBAL_PROJECT_KEY = '*';
+export { GLOBAL_PROJECT_KEY };
 
 export function normalizeProjectKey(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === '' || trimmed === GLOBAL_PROJECT_KEY) return GLOBAL_PROJECT_KEY;
-  return trimmed.replace(/\\/g, '/').replace(/\/+$/, '') || GLOBAL_PROJECT_KEY;
+  const norm = kitNormalizeProjectKey(raw);
+  return norm === '' ? GLOBAL_PROJECT_KEY : norm;
 }
 
 const DEFAULT_GRANTS: GrantsConfig = {
-  globalDefault: 'rw',
+  globalDefault: 'ro',
   projects: {},
 };
 
 function ruleToLevel(rule: GrantRuleValue): GrantLevel {
   return rule === 'deny' ? 'none' : rule;
+}
+
+function isProdEnvironment(env?: string): boolean {
+  if (!env) return false;
+  const lower = env.trim().toLowerCase();
+  return lower === 'prod' || lower === 'production';
 }
 
 export class GrantsStore {
@@ -40,12 +54,21 @@ export class GrantsStore {
     const globalDefault: GrantLevel =
       raw.globalDefault === 'ro' || raw.globalDefault === 'none' || raw.globalDefault === 'rw'
         ? raw.globalDefault
-        : 'rw';
+        : 'ro';
     const projects: Record<string, Record<string, GrantRuleValue>> = {};
     if (raw.projects && typeof raw.projects === 'object') {
       for (const [k, v] of Object.entries(raw.projects)) {
         if (v && typeof v === 'object') {
-          projects[normalizeProjectKey(k)] = { ...v };
+          const normKey = normalizeProjectKey(k);
+          const cleanRules: Record<string, GrantRuleValue> = {};
+          for (const [target, rule] of Object.entries(v)) {
+            if (rule === 'rw' || rule === 'ro' || rule === 'deny') {
+              cleanRules[target] = rule;
+            }
+          }
+          if (Object.keys(cleanRules).length > 0) {
+            projects[normKey] = { ...(projects[normKey] ?? {}), ...cleanRules };
+          }
         }
       }
     }
@@ -87,27 +110,43 @@ export class GrantsStore {
     return cfg;
   }
 
-  effectiveGrant(projectKey: string, alias: string): GrantLevel {
+  effectiveGrant(projectKey: string, alias: string, options?: { environment?: string }): GrantLevel {
     const cfg = this.getConfig();
     const normProject = normalizeProjectKey(projectKey);
 
-    // 1. Explicit project rules (exact match or ancestor path match)
     if (normProject !== GLOBAL_PROJECT_KEY) {
-      const exact = cfg.projects[normProject];
-      if (exact) {
-        if (exact[alias] !== undefined) return ruleToLevel(exact[alias]!);
-        if (exact['*'] !== undefined) return ruleToLevel(exact['*']!);
+      // 1. Deepest matching project or ancestor path with an explicit per-host rule
+      const perHostProjectKeys = Object.keys(cfg.projects).filter(
+        (k) => k !== GLOBAL_PROJECT_KEY && cfg.projects[k]?.[alias] !== undefined,
+      );
+      const bestHostProject = matchDeepestAncestorKey(perHostProjectKeys, normProject);
+      if (bestHostProject !== undefined) {
+        return ruleToLevel(cfg.projects[bestHostProject]![alias]!);
+      }
+
+      // 2. Deepest matching project or ancestor path with a wildcard '*' rule
+      const wildcardProjectKeys = Object.keys(cfg.projects).filter(
+        (k) => k !== GLOBAL_PROJECT_KEY && cfg.projects[k]?.['*'] !== undefined,
+      );
+      const bestWildcardProject = matchDeepestAncestorKey(wildcardProjectKeys, normProject);
+      if (bestWildcardProject !== undefined) {
+        return ruleToLevel(cfg.projects[bestWildcardProject]!['*']!);
       }
     }
 
-    // 2. Global '*' project overrides
+    // 3. Global '*' explicit overrides
     const globalRules = cfg.projects[GLOBAL_PROJECT_KEY];
     if (globalRules) {
       if (globalRules[alias] !== undefined) return ruleToLevel(globalRules[alias]!);
       if (globalRules['*'] !== undefined) return ruleToLevel(globalRules['*']!);
     }
 
-    // 3. Global default
+    // 4. Production protection: ungranted 'prod' hosts default to 'none'
+    if (isProdEnvironment(options?.environment)) {
+      return 'none';
+    }
+
+    // 5. Global default ('ro' on fresh installs; preserves user's saved preference)
     return cfg.globalDefault;
   }
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Paperclip, Play } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
@@ -7,6 +7,7 @@ import type { ClusterResult, SshPanelHostSummary } from '../types';
 interface Props {
   lang: Lang;
   hosts: SshPanelHostSummary[];
+  initialAlias?: string;
   recentCommands: string[];
   activeProject: string;
   onNotify: (msg: string, kind?: 'info' | 'success' | 'error') => void;
@@ -18,9 +19,22 @@ interface PendingDanger {
   command: string;
 }
 
-export const ClusterPanel: React.FC<Props> = ({ lang, hosts, recentCommands, activeProject, onNotify }) => {
+export const ClusterPanel: React.FC<Props> = ({
+  lang,
+  hosts,
+  initialAlias,
+  recentCommands,
+  activeProject,
+  onNotify,
+}) => {
   const t = useT(lang);
-  const [selectedAliases, setSelectedAliases] = useState<string[]>([]);
+  const [selectedAliases, setSelectedAliases] = useState<string[]>(initialAlias ? [initialAlias] : []);
+
+  useEffect(() => {
+    if (initialAlias) {
+      setSelectedAliases((prev) => (prev.includes(initialAlias) ? prev : [...prev, initialAlias]));
+    }
+  }, [initialAlias]);
   const [environment, setEnvironment] = useState('');
   const [tags, setTags] = useState('');
   const [maxWorkers, setMaxWorkers] = useState('8');
@@ -82,8 +96,14 @@ export const ClusterPanel: React.FC<Props> = ({ lang, hosts, recentCommands, act
           `## ${r.alias} (${r.ok ? 'OK' : 'FAILED'}, exit=${r.exitCode ?? 'null'})\n${r.stdout ?? ''}${r.stderr ? '\nSTDERR:\n' + r.stderr : ''}${r.error ? '\nERROR: ' + r.error : ''}`,
       )
       .join('\n\n');
-    const status = await bridge.attachContext(`Cluster: ${command.slice(0, 40)}`, text);
-    onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    const status = await bridge.attachContext(`Cluster: ${command.slice(0, 40)}`, text, {
+      id: `cluster:${command.slice(0, 40)}`,
+    });
+    if (status === 'failed') {
+      onNotify(t.common.attachFailed, 'error');
+    } else {
+      onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    }
   };
 
   return (

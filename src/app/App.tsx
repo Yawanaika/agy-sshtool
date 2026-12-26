@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FileText,
   FolderSync,
@@ -20,14 +20,14 @@ import { TerminalPanel } from './components/TerminalPanel';
 import { TransferPanel } from './components/TransferPanel';
 import { TunnelsPanel } from './components/TunnelsPanel';
 import { useT, type Lang } from './i18n';
-import type { AppServerState, TabKey } from './types';
+import type { AppServerState, TabKey, TunnelInfo } from './types';
 
 const DEFAULT_STATE: AppServerState = {
   hosts: [],
   keys: [],
   tunnels: [],
   terminals: [],
-  grants: { globalDefault: 'rw', projects: {} },
+  grants: { globalDefault: 'ro', projects: {} },
   uiState: {
     lang: 'zh',
     activeTab: 'hosts',
@@ -41,13 +41,34 @@ const DEFAULT_STATE: AppServerState = {
   dataDir: '',
 };
 
+const VALID_TABS = new Set<TabKey>(['hosts', 'terminal', 'transfer', 'tunnels', 'cluster', 'keys', 'grants', 'audit']);
+
+function detectInitialTheme(): 'light' | 'dark' {
+  if (typeof document !== 'undefined') {
+    if (document.documentElement.dataset.theme === 'dark' || document.documentElement.classList.contains('dark')) {
+      return 'dark';
+    }
+    if (document.documentElement.dataset.theme === 'light') {
+      return 'light';
+    }
+  }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'dark';
+}
+
 export const App: React.FC = () => {
   const [state, setState] = useState<AppServerState>(DEFAULT_STATE);
   const [activeTab, setActiveTab] = useState<TabKey>('hosts');
   const [lang, setLang] = useState<Lang>('zh');
+  const [theme, setTheme] = useState<'light' | 'dark'>(detectInitialTheme);
+  const [canSendMessage, setCanSendMessage] = useState(false);
   const [toast, setToast] = useState<{ msg: string; kind: 'info' | 'success' | 'error' } | null>(null);
   const [terminalLaunch, setTerminalLaunch] = useState<{ alias: string; seq: number } | null>(null);
-  const [sftpTarget, setSftpTarget] = useState<{ alias?: string; path?: string }>({});
+  const [sftpTarget, setSftpTarget] = useState<{ alias?: string; path?: string; seq?: number }>({});
+  const [focusedAlias, setFocusedAlias] = useState<string | undefined>(undefined);
+  const hydratedTabRef = useRef(false);
 
   const t = useT(lang);
 
@@ -64,14 +85,32 @@ export const App: React.FC = () => {
   const applyServerState = useCallback((next: AppServerState, applyInitial = false) => {
     setState(next);
     setLang(next.uiState.lang === 'en' ? 'en' : 'zh');
+
+    const persistedTab = VALID_TABS.has(next.uiState.activeTab) ? next.uiState.activeTab : 'hosts';
+
     if (applyInitial && next.initial) {
-      if (next.initial.tab) setActiveTab(next.initial.tab);
-      if (next.initial.alias && next.initial.tab === 'terminal') {
-        setTerminalLaunch({ alias: next.initial.alias, seq: Date.now() });
+      const targetTab = next.initial.tab && VALID_TABS.has(next.initial.tab) ? next.initial.tab : persistedTab;
+      setActiveTab(targetTab);
+      hydratedTabRef.current = true;
+
+      if (next.initial.alias) {
+        const alias = next.initial.alias;
+        setFocusedAlias(alias);
+        if (targetTab === 'terminal') {
+          setTerminalLaunch({ alias, seq: Date.now() });
+        } else if (targetTab === 'transfer') {
+          setSftpTarget({ alias, path: next.initial.remote_path || '/', seq: Date.now() });
+        }
+      } else if (targetTab === 'transfer' && next.initial.remote_path) {
+        setSftpTarget({ path: next.initial.remote_path, seq: Date.now() });
       }
-      if (next.initial.alias && next.initial.tab === 'transfer') {
-        setSftpTarget({ alias: next.initial.alias, path: next.initial.remote_path });
-      }
+      return;
+    }
+
+    // Restore persisted activeTab on initial connect hydration (when no explicit initial.tab arrived)
+    if (!hydratedTabRef.current) {
+      hydratedTabRef.current = true;
+      setActiveTab(persistedTab);
     }
   }, []);
 
@@ -85,8 +124,17 @@ export const App: React.FC = () => {
   useEffect(() => {
     bridge.setListeners({
       onToolResult: (incoming) => applyServerState(incoming, true),
+      onHostContext: (ctx) => {
+        if (ctx.theme === 'dark' || ctx.theme === 'light') {
+          setTheme(ctx.theme);
+        }
+      },
     });
-    void bridge.connect().then(async () => {
+    void bridge.connect().then(async (caps) => {
+      setCanSendMessage(caps.canSendMessage);
+      if (caps.hostContext?.theme === 'dark' || caps.hostContext?.theme === 'light') {
+        setTheme(caps.hostContext.theme);
+      }
       await refreshState();
     });
   }, [applyServerState, refreshState]);
@@ -108,9 +156,13 @@ export const App: React.FC = () => {
   };
 
   const handleOpenSftp = (alias: string) => {
-    setSftpTarget({ alias, path: '/' });
+    setSftpTarget({ alias, path: '/', seq: Date.now() });
     setActiveTab('transfer');
   };
+
+  const handleTunnelsChange = useCallback((tunnels: TunnelInfo[]) => {
+    setState((prev) => ({ ...prev, tunnels }));
+  }, []);
 
   const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
     { key: 'hosts', label: t.tabs.hosts, icon: <Server size={13} /> },
@@ -167,6 +219,7 @@ export const App: React.FC = () => {
             lang={lang}
             hosts={state.hosts}
             keys={state.keys}
+            initialAlias={focusedAlias}
             onRefresh={refreshState}
             onOpenTerminal={handleOpenTerminal}
             onOpenSftp={handleOpenSftp}
@@ -181,6 +234,8 @@ export const App: React.FC = () => {
             hosts={state.hosts}
             initialSessions={state.terminals}
             fontFamily={state.uiState.terminalFontFamily}
+            theme={theme}
+            canSendMessage={canSendMessage}
             isVisible={activeTab === 'terminal'}
             launchRequest={terminalLaunch}
             onNotify={notify}
@@ -191,8 +246,9 @@ export const App: React.FC = () => {
           <TransferPanel
             lang={lang}
             hosts={state.hosts}
-            initialAlias={sftpTarget.alias}
+            initialAlias={sftpTarget.alias ?? focusedAlias}
             initialPath={sftpTarget.path}
+            targetSeq={sftpTarget.seq}
             onNotify={notify}
           />
         )}
@@ -201,8 +257,10 @@ export const App: React.FC = () => {
           <TunnelsPanel
             lang={lang}
             hosts={state.hosts}
+            initialAlias={focusedAlias}
             initialTunnels={state.tunnels}
             isVisible={activeTab === 'tunnels'}
+            onTunnelsChange={handleTunnelsChange}
             onNotify={notify}
           />
         )}
@@ -211,6 +269,7 @@ export const App: React.FC = () => {
           <ClusterPanel
             lang={lang}
             hosts={state.hosts}
+            initialAlias={focusedAlias}
             recentCommands={state.uiState.recentCommands}
             activeProject={state.activeProject}
             onNotify={notify}
@@ -228,12 +287,15 @@ export const App: React.FC = () => {
             hosts={state.hosts}
             uiState={state.uiState}
             activeProject={state.activeProject}
+            initialAlias={focusedAlias}
             onRefresh={refreshState}
             onNotify={notify}
           />
         )}
 
-        {activeTab === 'audit' && <AuditPanel lang={lang} isVisible={activeTab === 'audit'} />}
+        {activeTab === 'audit' && (
+          <AuditPanel lang={lang} initialAlias={focusedAlias} isVisible={activeTab === 'audit'} />
+        )}
       </main>
 
       {toast && <div className={`toast ${toast.kind}`}>{toast.msg}</div>}

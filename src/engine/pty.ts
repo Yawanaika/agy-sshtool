@@ -19,24 +19,34 @@ export async function openShell(
 ): Promise<ShellSession> {
   const entry = engine.store.find(alias);
   if (entry === undefined) throw new Error(`alias '${alias}' not found — add it first`);
-  const { client, hops } = await connectChain(engine, entry, onKeyboardInteractive);
+  const { client, hops, transports } = await connectChain(engine, entry, onKeyboardInteractive);
+  const cleanupChain = (): void => {
+    try {
+      client.end();
+    } catch {
+      /* closed */
+    }
+    for (const hop of hops) {
+      try {
+        hop.end();
+      } catch {
+        /* closed */
+      }
+    }
+    for (const transport of transports) {
+      try {
+        transport.destroy();
+      } catch {
+        /* closed */
+      }
+    }
+  };
   return await new Promise<ShellSession>((resolve, reject) => {
     client.shell(
       { term: 'xterm-256color', cols: size.cols, rows: size.rows, width: 0, height: 0 },
       (error, stream) => {
       if (error !== undefined) {
-        try {
-          client.end();
-        } catch {
-          /* closed */
-        }
-        for (const hop of hops) {
-          try {
-            hop.end();
-          } catch {
-            /* closed */
-          }
-        }
+        cleanupChain();
         reject(error);
         return;
       }
@@ -44,18 +54,7 @@ export async function openShell(
       const teardown = (): void => {
         if (tornDown) return;
         tornDown = true;
-        try {
-          client.end();
-        } catch {
-          /* closed */
-        }
-        for (const hop of hops) {
-          try {
-            hop.end();
-          } catch {
-            /* closed */
-          }
-        }
+        cleanupChain();
       };
       let onDataCb: ((data: Buffer) => void) | undefined;
       let onExitCb: ((code: number | null, error?: string) => void) | undefined;

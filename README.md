@@ -4,12 +4,12 @@ English | [中文](README.zh.md)
 
 [![npm version](https://img.shields.io/npm/v/agy-sshtool.svg)](https://www.npmjs.com/package/agy-sshtool)
 [![npm downloads](https://img.shields.io/npm/dm/agy-sshtool.svg)](https://www.npmjs.com/package/agy-sshtool)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
 [![M8ven_Score](https://m8ven.ai/badge/mcp/yawanaika/agy-sshtool)](https://m8ven.ai/mcp/yawanaika/agy-sshtool?s=readme)
 
-A native **Google Antigravity (AGY)** SSH & SFTP plugin, MCP server, and interactive **SEP-1865 MCP App** console for remote Linux server operations — featuring a persistent `ssh2` connection pool, multi-hop `ProxyJump` / `ProxyCommand`, opt-in agent forwarding, multi-tab `xterm.js` web terminal over pure MCP (zero local ports), visual SFTP browser & transfer, `127.0.0.1` port-forward tunnels, concurrent cluster execution, managed keys, `~/.ssh/config` import, danger confirmation, optional project grants, and append-only audit logs.
+A native **Google Antigravity (AGY)** SSH & SFTP plugin, MCP server, and interactive **SEP-1865 MCP App** console for remote Linux server operations — featuring a persistent `ssh2` connection pool with TOFU/strict host-key verification, multi-hop `ProxyJump` / `ProxyCommand`, opt-in agent forwarding, multi-tab `xterm.js` web terminal over pure MCP (zero local ports), visual SFTP browser & transfer, `127.0.0.1` port-forward tunnels, concurrent cluster execution, managed keys, `~/.ssh/config` import, danger confirmation, least-privilege workspace grants, and secret-redacted rotating audit logs.
 
 ---
 
@@ -29,15 +29,15 @@ A native **Google Antigravity (AGY)** SSH & SFTP plugin, MCP server, and interac
 
 | Capability | Description |
 | :--- | :--- |
-| **Host Inventory** | CRUD, search, collapsible grouping by environment, single & per-group batch latency tests, AES-256-GCM encrypted credentials at rest (`0600`), encrypted export/import backup (`scrypt` + AES-256-GCM). Supports key, managed key, password, and SSH agent auth, multi-hop `ProxyJump`, `ProxyCommand` (`%h %p %r %n %%`), and opt-in `ForwardAgent` (`ssh -A`). |
-| **Managed Keys** | Register path-backed local keys (live stat readiness check) or import inline private keys (AES-256-GCM encrypted at rest) with optional passphrase and note, showing referencing host aliases. |
-| **`~/.ssh/config` Import** | One-click import supporting `Host`, `HostName`, `User`, `Port`, `IdentityFile`, `IdentityAgent`, `ForwardAgent`, `ProxyJump`, `ProxyCommand`, and recursive `Include` globs (with cycle guard). Skipped blocks (`wildcard`, `duplicate`, `match`, `invalid`) are reported clearly. |
-| **Persistent Connection Pool** | Reuses long-lived connections per alias, auto-sweeps after 30 min idle, pins tunnel links, auto-reconnects up to 3 times on mid-flight drops, and immediately recycles connections/tunnels/terminals when a host is edited or deleted. |
-| **Pure-MCP xterm.js Terminal** | Multi-tab interactive PTY web terminal (`@xterm/xterm` + `@xterm/addon-fit`) tunneled **purely over MCP `app_terminal` tool calls — zero local HTTP/WebSocket ports**. Survives tab switches and panel close/reopen with 256 KB UTF-8 scrollback replay, adaptive long-polling, keyboard-interactive prompts, live font switching, and one-click snapshot attachment to chat. |
-| **Visual SFTP Browser & Transfer** | Remote directory navigation, create folder, delete, browser file upload/download, host-local file & recursive directory upload, save-to-local download, and `@ssh:<alias>:<path>` chat context attachment. |
-| **Local Port Forwarding** | Forward remote intranet/database ports strictly to `127.0.0.1` (auto or fixed local port), auto-refreshing every 5s when visible and retiring automatically if the underlying SSH link drops. |
-| **Cluster Execution** | Execute one shell command concurrently across hosts filtered by `aliases`, `environment`, or `tags` (default concurrency 8) with expandable per-host output cards and chat summary export. |
-| **Hybrid Security & Audit** | AES-256-GCM encrypted store, SHA-256 scope-bound one-time `NEEDS_CONFIRMATION` challenges for destructive remote shell commands (`rm -rf`, `mkfs`, `dd of=/dev/...`, `shutdown`/`reboot`, firewall flushes, etc.), optional per-workspace/per-host `rw`/`ro`/`deny` grants (defaults to global `rw` out of the box), and append-only `audit.jsonl`. |
+| **Host Inventory** | CRUD, search, collapsible grouping by environment, single & per-group batch latency tests, AES-256-GCM encrypted credentials at rest (`0600`), encrypted export/import backup (`scrypt-v2` + AES-256-GCM with schema & hostname validation). Supports key, dynamically resolved managed keys, password, and SSH agent auth, per-host `hostKeyPolicy` (`tofu` / `strict` / `off`), multi-hop `ProxyJump`, `ProxyCommand` (`%h %p %r %n %%`), and opt-in `ForwardAgent` (`ssh -A`). |
+| **Managed Keys** | Register path-backed local keys (live stat readiness check) or import inline private keys (AES-256-GCM encrypted at rest) with optional passphrase and note. Keys resolve dynamically at connect time and automatically recycle affected pooled connections on update or delete. |
+| **`~/.ssh/config` Import** | OpenSSH-faithful parser supporting `Host *` inheritance, multi-alias splitting (`Host web1 web2`), first-match-wins precedence, `IdentityFile`, `IdentityAgent`, `ForwardAgent`, `ProxyJump`, `ProxyCommand`, and bounded recursive `Include` globs (cycle, depth, file-count & size guards). Explicitly warns on imported `ProxyCommand` / `ForwardAgent` hosts. |
+| **Persistent Connection Pool** | Reuses long-lived connections per alias, verifies host keys via TOFU (`known-hosts.json`) + `~/.ssh/known_hosts` on both direct hosts and jump hops, auto-sweeps after 30 min idle, pins tunnel links, retries stale pre-channel connections once without ever re-running in-flight commands, cleans up `ProxyCommand` process groups, and recycles connections/tunnels/terminals on host or key edits. |
+| **Pure-MCP xterm.js Terminal** | Multi-tab interactive PTY web terminal (`@xterm/xterm` + `@xterm/addon-fit`) tunneled **purely over MCP `app_terminal` tool calls — zero local HTTP/WebSocket ports**. Survives tab switches and panel close/reopen with 256 KB UTF-8 scrollback replay, adaptive long-polling, light/dark host theme sync, keyboard-interactive prompts, live font switching, multi-pill context attachment, and one-click "Send Output to AI" diagnostics. |
+| **Visual SFTP Browser & Transfer** | Remote directory navigation with symlink target resolution and directory filter, create folder, traversal-safe delete, 5 MiB browser file upload/download, host-local file & recursive directory upload (with Agent sensitive-path guards), save-to-local download, and `@ssh:<alias>:<path>` chat context pills. |
+| **Local Port Forwarding** | Forward remote intranet/database ports strictly to `127.0.0.1` (auto or fixed local port), grant-scoped per project, auto-refreshing every 5s when visible, and retiring automatically if the underlying SSH link drops. |
+| **Cluster Execution** | Execute one shell command concurrently across hosts filtered by `aliases`, `environment`, or `tags` (configurable up to 32 workers, default 8) with expandable per-host output cards, unknown-alias reporting, and chat summary export. |
+| **Defense-in-Depth Security & Audit** | AES-256-GCM encrypted store, anti-MITM TOFU/strict host-key pinning, hardened shell guard (line continuations, split `-r -f`, obfuscation & inline interpreter detection + strict read-only allowlist), one-time SHA-256 `NEEDS_CONFIRMATION` challenges, least-privilege workspace grants (fresh default **`ro`**, **`prod`** hosts default **`none`**, deepest-ancestor matching), and 10 MiB rotating secret-redacted `audit.jsonl`. |
 
 ---
 
@@ -91,12 +91,13 @@ node bin/cli.mjs install --link
 
 ## MCP Architecture
 
-### Model-Facing Tools (2 tools, minimal context overhead)
+### Model-Facing Tools (3 role-separated tools, slim UTF-8 truncated outputs)
 
-| Tool | Purpose |
-| :--- | :--- |
-| `ssh_manager` | Unified 8-action remote SSH tool: `list_hosts`, `exec`, `cluster`, `upload`, `download`, `ls`, `tunnel` (`start` / `list` / `stop`), `test`. |
-| `open_ssh_console` | Opens the interactive MCP App (`ui://agy-sshtool/app.html`) in `aux_pane` or `global` sidebar, with optional `tab`, `alias`, and `remote_path`. |
+| Tool | Annotations | Purpose |
+| :--- | :--- | :--- |
+| `ssh_query` | `readOnlyHint: true`, `destructiveHint: false` | Read-only remote inspection: `list_hosts`, `ls` (capped at 300 entries), `test`, `tunnel_list`, `exec_readonly`, `cluster_readonly` (strict read-only allowlist enforced even on `rw` hosts). |
+| `ssh_execute` | `readOnlyHint: false`, `destructiveHint: true` | Mutating & transfer operations: `exec`, `cluster` (up to 32 workers), `upload`, `download`, `tunnel` (`start` / `list` / `stop`). |
+| `open_ssh_console` | `readOnlyHint: true`, `openWorldHint: false` | Opens the interactive MCP App (`ui://agy-sshtool/app.html`) in `aux_pane` (`hideFloatingComposer: true`) or `global` sidebar, with optional `tab`, `alias`, and `remote_path`. |
 
 ### App-Only Tools (`_meta.ui.visibility: ["app"]`, hidden from model)
 
@@ -106,12 +107,13 @@ node bin/cli.mjs install --link
 
 ## Security Model
 
-1. **Encryption at Rest**: Passwords, key passphrases, and imported private keys are encrypted with AES-256-GCM (AAD context-bound per host/key field) before writing `hosts.json` (`0600`). The 32-byte master key lives in `<dataDir>/.master.key` (`0600`) or `AGY_SSHTOOL_MASTER_KEY`. Secrets are never returned to the model or frontend UI.
-2. **Danger Command Gate**: Destructive commands (`rm -rf`, `mkfs`, `dd of=/dev/...`, `shutdown`/`reboot`, `iptables -F`, `chmod -R ... /`, piped remote shell execution, etc.) return `NEEDS_CONFIRMATION` with a one-time SHA-256 scope-bound `challengeId` (5-minute TTL). Both Agent and Console share the same non-bypassable gate.
-3. **Flexible Project Grants**: Defaults to global `rw` so configured hosts work immediately; switch global default to `ro` or `none` (or add per-workspace / per-host `rw` / `ro` / `deny` overrides) in the **Grants & Settings** tab.
-4. **Loopback-Only Tunnels**: Port-forward listeners bind exclusively to `127.0.0.1` and retire automatically when the SSH connection closes.
-5. **Opt-in Agent Forwarding**: Disabled by default per host. When enabled, fails explicitly if no local agent socket is available instead of silently downgrading.
-6. **Full Audit Trail**: Every operation (exec, cluster, SFTP, tunnels, terminal open/close, danger challenges, denials) is appended to `audit.jsonl`.
+1. **Encryption at Rest**: Passwords, key passphrases, and imported private keys are encrypted with AES-256-GCM (AAD context-bound per host/key field) before writing `hosts.json` (`0600`). The 32-byte master key lives in `<dataDir>/.master.key` (`0600`, created atomically with `wx`) or `AGY_SSHTOOL_MASTER_KEY`. Secrets are never returned to the model or frontend UI.
+2. **SSH Host Key Verification (Anti-MITM)**: Both direct connections and `ProxyJump` hops verify server public keys against `~/.ssh/known_hosts` (plain, wildcard, `@revoked`, and HMAC-SHA1 hashed hosts) plus local TOFU SHA-256 fingerprints (`known-hosts.json`). Key mismatches immediately abort with an explicit MITM warning. Configurable per host (`tofu` default, `strict`, or `off`).
+3. **Least-Privilege Workspace Grants & Production Protection**: Fresh installs default to global **`ro` (read-only)** (existing saved `grants.json` preferences are preserved). Hosts tagged `environment: "prod"` default to **`none` (denied)** until explicitly authorized in **Grants & Settings**. Workspace matching resolves the **deepest matching ancestor path**, and MCP tool calls converge subpaths to active workspace roots.
+4. **Hardened Command Guard & Danger Gate**: Preprocesses line continuations, quote/backslash/ANSI-C obfuscations, and split flags (`rm -r -f`, `--recursive --force`). Blocks `find -delete`, `rsync --delete`, `xargs rm`, inline interpreters (`python -c`, `perl -e`, `node -e`, `bash -c`, `eval`, `base64 -d | sh`), and outbound uploads (`curl -d/-F/-T`) behind one-time SHA-256 scope-bound `NEEDS_CONFIRMATION` challenges (5-minute TTL, `timingSafeEqual`). Enforces a strict read-only allowlist for `ro` grants and `ssh_query`.
+5. **SFTP & ProxyCommand Injection Boundaries**: Strict allowlist validation on `host`, `user`, `alias`, and `proxyJump` blocks shell metacharacters in `ProxyCommand`. Agent SFTP blocks reading sensitive local credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.npmrc`, plugin `dataDir`) and overwriting sensitive shell/system paths (`~/.ssh`, `~/.zshrc`, `~/.bashrc`, `/etc`), and normalizes all remote paths (`path.posix.normalize`) to block `/tmp/..` traversal.
+6. **Loopback-Only Tunnels & Opt-in Agent Forwarding**: Port-forward listeners bind exclusively to `127.0.0.1`, enforce host grants on list/start/stop, and retire when the SSH link closes. Agent forwarding (`-A`) is opt-in per host and never silently downgrades.
+7. **Redacted Rotating Audit Trail**: Every operation (including keys, grants, SFTP, terminals, tunnels, backups, challenges, and denials) is scrubbed for passwords/tokens/URL credentials and written to `audit.jsonl` (10 MiB auto-rotation, reverse chunked tail search).
 
 ---
 
@@ -144,9 +146,10 @@ Defaults to `${PLUGIN_DATA}` (typically `~/.gemini/antigravity/plugin_data/agy-s
 
 - `.master.key` (`0600`) — 32-byte AES-256-GCM master key
 - `hosts.json` (`0600`) — hosts & managed keys (credentials encrypted)
-- `grants.json` (`0600`) — global default & per-workspace/host grant rules
+- `known-hosts.json` (`0600`) — TOFU & trusted SSH host key SHA-256 fingerprints
+- `grants.json` (`0600`) — global default (`ro` on new installs) & per-workspace/host grant rules
 - `ui-state.json` (`0600`) — language, active tab, `connectTimeoutMs`, `terminalFontFamily`, recent commands
-- `audit.jsonl` (`0600`) — append-only operation audit log
+- `audit.jsonl` (`0600`) — secret-redacted, 10 MiB rotating operation audit log
 
 ---
 
@@ -170,4 +173,4 @@ npm test            # Run Vitest unit & embedded ssh2 server integration tests
 ## Acknowledgements & License
 
 - Inspired by [dsh-ssh](https://github.com/zhu1090093659/dsh-web) and [agy-dbtool](https://github.com/Yawanaika/agy-dbtool), re-architected natively for the Antigravity plugin system and SEP-1865 MCP App protocol.
-- Licensed under the [MIT License](LICENSE).
+- Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`SEE LICENSE IN LICENSE`).

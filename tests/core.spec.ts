@@ -9,7 +9,13 @@ import { expandProxyTokens } from '../src/engine/proxy-command.js';
 import { McpTerminalRegistry } from '../src/engine/terminal-sessions.js';
 import type { ShellSession } from '../src/engine/pty.js';
 import { ChallengeStore, classifyShellCommand } from '../src/guard/index.js';
-import { handleSshToolAction, SshToolError, SshToolService } from '../src/manager.js';
+import {
+  handleSshExecuteAction,
+  handleSshQueryAction,
+  handleSshToolAction,
+  SshToolError,
+  SshToolService,
+} from '../src/manager.js';
 import {
   CallToolRequestSchema,
   ListResourcesRequestSchema,
@@ -208,6 +214,7 @@ describe('agy-sshtool core security, store & engine', () => {
     expect(res.imported.map((h) => h.alias).sort()).toEqual(['app-1', 'db-box']);
     expect(res.skipped.some((s) => s.reason === 'wildcard')).toBe(true);
     expect(res.skipped.some((s) => s.reason === 'match')).toBe(true);
+    expect(res.securityWarnings?.forwardAgentAliases).toEqual(['db-box']);
 
     const db = store.hosts.find('db-box');
     expect(db?.port).toBe(2200);
@@ -274,14 +281,22 @@ describe('agy-sshtool core security, store & engine', () => {
     const service = new SshToolService(store);
     cleanups.push(() => service.dispose());
 
-    // 1. Exec + pool reuse
-    const execRes = await handleSshToolAction(service, { action: 'exec', alias: 'box-1', command: 'echo hello' });
+    // 1. Default global grant is 'ro': read-only exec works, mutating/danger commands are blocked
+    expect(store.grants.getConfig().globalDefault).toBe('ro');
+    const execRes = await handleSshQueryAction(service, { action: 'exec_readonly', alias: 'box-1', command: 'echo hello' });
     expect(execRes.text).toContain('EXEC:echo hello');
 
-    // 2. Danger confirmation flow
+    await expect(
+      handleSshExecuteAction(service, { action: 'exec', alias: 'box-1', command: 'rm -rf /tmp/demo' }),
+    ).rejects.toMatchObject({ code: 'READ_ONLY' });
+
+    // Grant 'rw' globally on box-1 for write/danger/tunnel tests
+    store.grants.setGrant('*', 'box-1', 'rw');
+
+    // 2. Danger confirmation flow (with rw grant)
     let challengeId = '';
     try {
-      await handleSshToolAction(service, { action: 'exec', alias: 'box-1', command: 'rm -rf /tmp/demo' });
+      await handleSshExecuteAction(service, { action: 'exec', alias: 'box-1', command: 'rm -rf /tmp/demo' });
       expect.fail('Expected NEEDS_CONFIRMATION');
     } catch (err) {
       expect(err).toBeInstanceOf(SshToolError);
@@ -290,7 +305,7 @@ describe('agy-sshtool core security, store & engine', () => {
       challengeId = String(sshErr.details?.challengeId ?? '');
       expect(challengeId).not.toBe('');
     }
-    const confirmed = await handleSshToolAction(service, {
+    const confirmed = await handleSshExecuteAction(service, {
       action: 'exec',
       alias: 'box-1',
       command: 'rm -rf /tmp/demo',
@@ -398,7 +413,7 @@ describe('agy-sshtool core security, store & engine', () => {
     expect(logs.some((l) => l.outcome === 'denied')).toBe(true);
   });
 
-  it('constructs MCP server cleanly with all 10 tools, complete annotations, and ui:// resource', async () => {
+  it('constructs MCP server cleanly with all 11 tools (ssh_query, ssh_execute, open_ssh_console + 8 app tools), complete annotations, and ui:// resource', async () => {
     const dir = makeTempDir();
     dirs.push(dir);
     const { server, service } = createSshToolServer(dir);
@@ -432,7 +447,7 @@ describe('agy-sshtool core security, store & engine', () => {
       const vis = (t._meta?.ui as { visibility?: string[] } | undefined)?.visibility;
       return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app';
     });
-    expect(modelTools.map((t) => t.name).sort()).toEqual(['open_ssh_console', 'ssh_manager']);
+    expect(modelTools.map((t) => t.name).sort()).toEqual(['open_ssh_console', 'ssh_execute', 'ssh_query']);
     expect(appOnlyTools.map((t) => t.name).sort()).toEqual([
       'app_cluster',
       'app_grants',
@@ -460,7 +475,20 @@ describe('agy-sshtool core security, store & engine', () => {
       idempotentHint: true,
       openWorldHint: false,
     });
-    expect(byName.get('ssh_manager')?.annotations).toMatchObject({
+    const consoleUiMeta = byName.get('open_ssh_console')?._meta?.['com.google.antigravity/ui'] as {
+      entrypoints?: Array<{ type: string; hideFloatingComposer?: boolean }>;
+    };
+    expect(consoleUiMeta?.entrypoints?.find((e) => e.type === 'aux_pane')?.hideFloatingComposer).toBe(true);
+
+    expect(byName.get('ssh_query')?.annotations).toMatchObject({
+      title: 'SSH Inspect (Read-Only)',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    });
+    expect(byName.get('ssh_execute')?.annotations).toMatchObject({
+      title: 'SSH Execute (Write / Transfer / Tunnel)',
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,
@@ -480,7 +508,7 @@ describe('agy-sshtool core security, store & engine', () => {
     expect(htmlRes.contents[0]?.text.length).toBeGreaterThan(50);
   });
 
-  it('invokes all 10 MCP tools (ssh_manager, open_ssh_console, app_state, app_hosts, app_keys, app_terminal, app_sftp, app_tunnels, app_cluster, app_grants) end-to-end', async () => {
+  it('invokes all 11 MCP tools (ssh_query, ssh_execute, open_ssh_console + 8 app tools) end-to-end', async () => {
     const dir = makeTempDir();
     dirs.push(dir);
     const sshd = await startEmbeddedSshServer('mcp-pass-123');
@@ -541,16 +569,36 @@ describe('agy-sshtool core security, store & engine', () => {
     expect(opened.isError).toBeUndefined();
     expect((opened.structuredContent?.hosts as unknown[]).length).toBe(1);
 
-    // 5. ssh_manager
-    const listedByModel = await callTool('ssh_manager', { action: 'list_hosts', project_path: '/workspace/ssh-mcp' });
+    // 5. ssh_query (works under default 'ro')
+    const listedByModel = await callTool('ssh_query', { action: 'list_hosts', project_path: '/workspace/ssh-mcp' });
     expect(listedByModel.content[0]?.text).toContain('mcp-box');
-    const execByModel = await callTool('ssh_manager', {
-      action: 'exec',
+    const execReadOnlyByModel = await callTool('ssh_query', {
+      action: 'exec_readonly',
       alias: 'mcp-box',
       command: 'echo mcp-ok',
       project_path: '/workspace/ssh-mcp',
     });
-    expect(execByModel.content[0]?.text).toContain('EXEC:echo mcp-ok');
+    expect(execReadOnlyByModel.content[0]?.text).toContain('EXEC:echo mcp-ok');
+    // Slim structuredContent must NOT duplicate stdout payload
+    expect('stdout' in (execReadOnlyByModel.structuredContent ?? {})).toBe(false);
+
+    // Grant rw on /workspace/ssh-mcp for mutating tool tests (ssh_execute & app_terminal)
+    const grantRw = await callTool('app_grants', {
+      op: 'set_grant',
+      project_key: '/workspace/ssh-mcp',
+      target: 'mcp-box',
+      level: 'rw',
+    });
+    expect(grantRw.structuredContent?.ok).toBe(true);
+
+    // 5b. ssh_execute
+    const execByModel = await callTool('ssh_execute', {
+      action: 'exec',
+      alias: 'mcp-box',
+      command: 'touch /tmp/ok',
+      project_path: '/workspace/ssh-mcp',
+    });
+    expect(execByModel.content[0]?.text).toContain('EXEC:touch /tmp/ok');
 
     // 6. app_cluster
     const clusterSingle = await callTool('app_cluster', {
@@ -568,7 +616,7 @@ describe('agy-sshtool core security, store & engine', () => {
     });
     expect(clusterRun.structuredContent?.ok).toBe(true);
 
-    // 7. app_terminal
+    // 7. app_terminal (requires rw grant)
     const termOpened = await callTool('app_terminal', { op: 'open', alias: 'mcp-box', cols: 80, rows: 24 });
     expect(termOpened.structuredContent?.ok).toBe(true);
     const sid = (termOpened.structuredContent?.data as { sessionId: string }).sessionId;
@@ -593,7 +641,16 @@ describe('agy-sshtool core security, store & engine', () => {
     expect(sftpMissing.isError).toBe(true);
     expect(sftpMissing.structuredContent?.ok).toBe(false);
 
-    // 10. app_grants
+    // 10. app_grants (including Zod validation on invalid level)
+    const badGrant = await callTool('app_grants', {
+      op: 'set_grant',
+      project_key: '/workspace/ssh-mcp',
+      target: 'mcp-box',
+      level: 'superadmin',
+    });
+    expect(badGrant.isError).toBe(true);
+    expect(badGrant.structuredContent?.code).toBe('INVALID_ARGS');
+
     const grantSet = await callTool('app_grants', {
       op: 'set_grant',
       project_key: '/workspace/ssh-mcp',

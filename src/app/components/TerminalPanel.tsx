@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
-import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
-import { Paperclip, Plus, X } from 'lucide-react';
+import { Terminal as XTerm, type IDisposable, type ITheme } from '@xterm/xterm';
+import { Paperclip, Plus, Send, X } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
 import type { SshPanelHostSummary, TerminalAuthPrompt, TerminalPollResult, TerminalSessionInfo } from '../types';
@@ -11,12 +11,28 @@ interface Props {
   hosts: SshPanelHostSummary[];
   initialSessions: TerminalSessionInfo[];
   fontFamily: string;
+  theme?: 'light' | 'dark';
+  canSendMessage?: boolean;
   isVisible: boolean;
   launchRequest?: { alias: string; seq: number } | null;
   onNotify: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
 const DEFAULT_FONT_FAMILY = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+
+const XTERM_DARK_THEME: ITheme = {
+  background: '#0d1117',
+  foreground: '#e6edf3',
+  cursor: '#58a6ff',
+  selectionBackground: 'rgba(88, 166, 255, 0.3)',
+};
+
+const XTERM_LIGHT_THEME: ITheme = {
+  background: '#f8fafc',
+  foreground: '#1e293b',
+  cursor: '#2563eb',
+  selectionBackground: 'rgba(37, 99, 235, 0.22)',
+};
 
 function resolveFontFamily(custom: string): string {
   const trimmed = custom.trim();
@@ -28,6 +44,8 @@ export const TerminalPanel: React.FC<Props> = ({
   hosts,
   initialSessions,
   fontFamily,
+  theme = 'dark',
+  canSendMessage = false,
   isVisible,
   launchRequest,
   onNotify,
@@ -48,6 +66,7 @@ export const TerminalPanel: React.FC<Props> = ({
   const activeIdRef = useRef<string>(activeId);
   const isVisibleRef = useRef<boolean>(isVisible);
   const fontFamilyRef = useRef<string>(fontFamily);
+  const themeRef = useRef<'light' | 'dark'>(theme);
   const lastSeqRef = useRef<number>(0);
   const lastLaunchSeqRef = useRef<number>(0);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
@@ -62,6 +81,16 @@ export const TerminalPanel: React.FC<Props> = ({
   activeIdRef.current = activeId;
   isVisibleRef.current = isVisible;
   fontFamilyRef.current = fontFamily;
+  themeRef.current = theme;
+
+  // Initialize KBI answers cleanly in an effect (never inside a setState updater)
+  useEffect(() => {
+    if (authPrompt) {
+      setAuthAnswers(authPrompt.prompt.prompts.map(() => ''));
+    } else {
+      setAuthAnswers([]);
+    }
+  }, [authPrompt?.sessionId, authPrompt?.prompt.prompts.length]);
 
   useEffect(() => {
     if (!selectedAlias && hosts[0]) setSelectedAlias(hosts[0].alias);
@@ -140,12 +169,7 @@ export const TerminalPanel: React.FC<Props> = ({
       lineHeight: 1.2,
       macOptionIsMeta: true,
       fontFamily: resolveFontFamily(fontFamilyRef.current),
-      theme: {
-        background: '#0d1117',
-        foreground: '#e6edf3',
-        cursor: '#58a6ff',
-        selectionBackground: 'rgba(88, 166, 255, 0.3)',
-      },
+      theme: themeRef.current === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME,
       scrollback: 5000,
     });
 
@@ -292,6 +316,12 @@ export const TerminalPanel: React.FC<Props> = ({
     }
   }, [fontFamily, fitNow, sendResize]);
 
+  // Dynamically sync xterm theme with host light/dark mode
+  useEffect(() => {
+    if (!xtermRef.current) return;
+    xtermRef.current.options.theme = theme === 'light' ? XTERM_LIGHT_THEME : XTERM_DARK_THEME;
+  }, [theme]);
+
   const openNewTerminal = useCallback(
     async (alias: string) => {
       if (!alias) return;
@@ -365,7 +395,6 @@ export const TerminalPanel: React.FC<Props> = ({
       if (res.pendingAuth) {
         setAuthPrompt((cur) => {
           if (cur?.sessionId === res.sessionId) return cur;
-          setAuthAnswers(res.pendingAuth!.prompts.map(() => ''));
           return { sessionId: res.sessionId, prompt: res.pendingAuth! };
         });
       } else {
@@ -444,10 +473,16 @@ export const TerminalPanel: React.FC<Props> = ({
       onNotify(res.error ?? 'Failed to close terminal', 'error');
       return;
     }
+    setAuthPrompt((cur) => (cur?.sessionId === sessionId ? null : cur));
     setSessions((prev) => {
       const next = prev.filter((s) => s.sessionId !== sessionId);
       if (activeId === sessionId) {
-        setActiveId(next[0]?.sessionId ?? '');
+        const nextActive = next[0]?.sessionId ?? '';
+        setActiveId(nextActive);
+        if (!nextActive) {
+          xtermRef.current?.reset();
+          setDims(null);
+        }
       }
       return next;
     });
@@ -459,6 +494,16 @@ export const TerminalPanel: React.FC<Props> = ({
       op: 'auth_response',
       session_id: authPrompt.sessionId,
       responses: authAnswers,
+    });
+    setAuthPrompt(null);
+  };
+
+  const handleCancelAuth = async () => {
+    if (!authPrompt) return;
+    await bridge.callTool('app_terminal', {
+      op: 'auth_response',
+      session_id: authPrompt.sessionId,
+      responses: [],
     });
     setAuthPrompt(null);
   };
@@ -477,8 +522,46 @@ export const TerminalPanel: React.FC<Props> = ({
     const status = await bridge.attachContext(
       `@ssh:${active?.alias ?? activeId} terminal`,
       res.data.text || '(empty terminal output)',
+      { id: `term:${activeId}`, description: `Terminal output from ${active?.alias ?? activeId}` },
     );
-    onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    if (status === 'failed') {
+      onNotify(t.common.attachFailed, 'error');
+    } else {
+      onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    }
+  };
+
+  const handleSendToAi = async () => {
+    if (!activeId) return;
+    const active = sessions.find((s) => s.sessionId === activeId);
+    const res = await bridge.callTool<{ text: string }>('app_terminal', {
+      op: 'snapshot',
+      session_id: activeId,
+    });
+    if (!res.ok || !res.data) {
+      onNotify(res.error ?? 'Snapshot failed', 'error');
+      return;
+    }
+    const label = active?.alias ?? activeId;
+    const snippet = (res.data.text || '(empty terminal output)').slice(-8000);
+    const prompt =
+      lang === 'zh'
+        ? `请帮我诊断远端主机 \`@ssh:${label}\` 的终端输出：\n\`\`\`text\n${snippet}\n\`\`\``
+        : `Please diagnose the following terminal output from \`@ssh:${label}\`:\n\`\`\`text\n${snippet}\n\`\`\``;
+    const sent = await bridge.sendChatMessage(prompt);
+    if (sent) {
+      onNotify(t.terminal.sentToAi, 'success');
+      return;
+    }
+    const fallback = await bridge.attachContext(`@ssh:${label} terminal`, snippet, {
+      id: `term:${activeId}`,
+      description: `Terminal output from ${label}`,
+    });
+    if (fallback === 'failed') {
+      onNotify(t.common.attachFailed, 'error');
+    } else {
+      onNotify(fallback === 'attached' ? t.common.attached : t.common.copied, 'success');
+    }
   };
 
   return (
@@ -505,9 +588,18 @@ export const TerminalPanel: React.FC<Props> = ({
           <Plus size={14} /> {t.terminal.newTab}
         </button>
         {activeId && (
-          <button className="btn" onClick={() => void handleAttachSnapshot()}>
-            <Paperclip size={13} /> {t.terminal.attachSnapshot}
-          </button>
+          <>
+            <button className="btn" onClick={() => void handleAttachSnapshot()}>
+              <Paperclip size={13} /> {t.terminal.attachSnapshot}
+            </button>
+            <button
+              className="btn"
+              title={canSendMessage ? t.terminal.sendToAi : t.terminal.attachSnapshot}
+              onClick={() => void handleSendToAi()}
+            >
+              <Send size={13} /> {t.terminal.sendToAi}
+            </button>
+          </>
         )}
         {dims && (
           <span className="badge mono" style={{ marginLeft: 'auto' }}>
@@ -598,6 +690,9 @@ export const TerminalPanel: React.FC<Props> = ({
               ))}
             </div>
             <div className="modal-footer">
+              <button className="btn" onClick={() => void handleCancelAuth()}>
+                {t.common.cancel}
+              </button>
               <button className="btn btn-primary" onClick={() => void handleSubmitAuth()}>
                 {t.terminal.submitAuth}
               </button>

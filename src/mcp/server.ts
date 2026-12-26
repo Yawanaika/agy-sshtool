@@ -3,9 +3,10 @@
  * agy-sshtool Native Antigravity MCP Server + MCP App (SEP-1865)
  *
  * Exposes:
- *  - Model tools (2 clean tools):
- *      1. `ssh_manager`: multi-action remote SSH tool (list_hosts, exec, cluster, upload, download, ls, tunnel, test)
- *      2. `open_ssh_console`: opens the interactive AGY SSH Tool MCP App (aux_pane + global entrypoints)
+ *  - Model tools (3 clean, role-separated tools):
+ *      1. `ssh_query`   (read-only): list_hosts, ls, test, tunnel_list, exec_readonly, cluster_readonly
+ *      2. `ssh_execute` (mutating):  exec, cluster, upload, download, tunnel
+ *      3. `open_ssh_console`: opens the interactive AGY SSH Tool MCP App (aux_pane + global entrypoints)
  *  - App-only tools (`_meta.ui.visibility = ["app"]`, hidden from model):
  *      `app_state`, `app_hosts`, `app_keys`, `app_terminal`, `app_sftp`, `app_tunnels`, `app_cluster`, `app_grants`
  *  - UI Resource:
@@ -23,120 +24,273 @@ import {
   ReadResourceRequestSchema,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import { handleSshToolAction, SshToolError, SshToolService, type SshToolActionArgs } from '../manager.js';
-import type { GrantLevel, GrantRuleValue, HostPayload, SshKeyPayload, UiState } from '../protocol.js';
-import { GLOBAL_PROJECT_KEY, normalizeProjectKey, SshToolStore } from '../store/index.js';
+import {
+  createAppHtmlReader,
+  createRootsResolver,
+  isDirectEntrypoint,
+  parseCliFlag,
+  resolveModelProjectPath,
+  setupGracefulShutdown,
+} from 'agy-plugin-kit/mcp';
+import { z } from 'zod';
+import {
+  handleSshExecuteAction,
+  handleSshQueryAction,
+  SshToolError,
+  SshToolService,
+  type SshExecuteActionArgs,
+  type SshQueryActionArgs,
+} from '../manager.js';
+import type { HostPayload, SshKeyPayload, UiState } from '../protocol.js';
+import { normalizeProjectKey, SshToolStore } from '../store/index.js';
 
 export const APP_RESOURCE_URI = 'ui://agy-sshtool/app.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_APP_HTML_PATH = path.resolve(__dirname, '../app/index.html');
-
-function normalizeCliDataDir(raw: string): string | undefined {
-  const val = raw.trim();
-  if (val === '' || /^\$\{[A-Z0-9_]+\}$/.test(val)) return undefined;
-  return val;
-}
-
-function parseCliDataDir(argv: string[]): string | undefined {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
-    if (arg.startsWith('--data-dir=')) {
-      const val = normalizeCliDataDir(arg.slice('--data-dir='.length));
-      if (val !== undefined) return val;
-    } else if (arg === '--data-dir' && argv[i + 1]) {
-      const val = normalizeCliDataDir(argv[i + 1]!);
-      if (val !== undefined) return val;
-    }
-  }
-  return undefined;
-}
-
-function readAppHtml(): string {
-  const overridePath = process.env['AGY_SSHTOOL_APP_HTML'];
-  const filePath = overridePath && overridePath.trim() !== '' ? overridePath.trim() : DEFAULT_APP_HTML_PATH;
-  if (!fs.existsSync(filePath)) {
-    return `<!doctype html><html><body style="font-family:system-ui;padding:24px;">
-      <h2>AGY SSH Tool UI not built</h2>
-      <p>Expected bundle at <code>${filePath}</code>. Run <code>npm run build</code> inside the plugin directory.</p>
-    </body></html>`;
-  }
-  return fs.readFileSync(filePath, 'utf8');
-}
-
-function fileUriToPath(uri: string): string | null {
+const PKG_VERSION = (() => {
   try {
-    if (!uri.startsWith('file://')) return null;
-    return fileURLToPath(uri);
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8')) as {
+      version?: string;
+    };
+    return pkg.version ?? '1.1.0';
   } catch {
-    return null;
+    return '1.1.0';
   }
-}
+})();
 
-async function listClientRoots(server: Server): Promise<string[]> {
-  try {
-    const caps = server.getClientCapabilities();
-    if (!caps?.roots) return [];
-    const res = await Promise.race([
-      server.listRoots(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-    ]);
-    if (!res || !Array.isArray(res.roots)) return [];
-    const paths: string[] = [];
-    for (const r of res.roots) {
-      const p = typeof r?.uri === 'string' ? fileUriToPath(r.uri) : null;
-      if (p) paths.push(normalizeProjectKey(p));
-    }
-    return [...new Set(paths)];
-  } catch {
-    return [];
-  }
-}
+const readAppHtml = createAppHtmlReader(DEFAULT_APP_HTML_PATH, 'AGY_SSHTOOL_APP_HTML', 'AGY SSH Tool');
 
-function resolveModelProjectPath(requested: string | undefined, roots: string[], fallbackActive?: string): string {
-  const reqTrim = typeof requested === 'string' ? requested.trim() : '';
-  if (roots.length > 0) {
-    if (reqTrim !== '' && reqTrim !== GLOBAL_PROJECT_KEY) {
-      const norm = normalizeProjectKey(reqTrim);
-      const matched = roots.find((r) => norm === r || norm.startsWith(r + '/'));
-      if (matched) return norm;
-      return roots[0]!;
-    }
-    return roots[0]!;
+// --- Zod Schemas ---
+
+const SshQueryArgsSchema = z.object({
+  action: z.enum(['list_hosts', 'ls', 'test', 'tunnel_list', 'exec_readonly', 'cluster_readonly']),
+  project_path: z.string().optional(),
+  query: z.string().optional(),
+  alias: z.string().optional(),
+  remote_path: z.string().optional(),
+  command: z.string().optional(),
+  timeout_ms: z.number().int().min(100).max(600_000).optional(),
+  aliases: z.array(z.string()).optional(),
+  environment: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  max_workers: z.number().int().min(1).max(32).optional(),
+});
+
+const SshExecuteArgsSchema = z.object({
+  action: z.enum(['exec', 'cluster', 'upload', 'download', 'tunnel']),
+  project_path: z.string().optional(),
+  alias: z.string().optional(),
+  command: z.string().optional(),
+  timeout_ms: z.number().int().min(100).max(600_000).optional(),
+  aliases: z.array(z.string()).optional(),
+  environment: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  max_workers: z.number().int().min(1).max(32).optional(),
+  local_path: z.string().optional(),
+  remote_path: z.string().optional(),
+  recursive: z.boolean().optional(),
+  tunnel_action: z.enum(['start', 'list', 'stop']).optional(),
+  remote_port: z.number().int().min(1).max(65535).optional(),
+  remote_host: z.string().optional(),
+  local_port: z.number().int().min(0).max(65535).optional(),
+  tunnel_id: z.string().optional(),
+  challenge_id: z.string().optional(),
+});
+
+const OpenConsoleArgsSchema = z.object({
+  tab: z.enum(['hosts', 'terminal', 'transfer', 'tunnels', 'cluster', 'keys', 'grants', 'audit']).optional(),
+  alias: z.string().optional(),
+  remote_path: z.string().optional(),
+  project_path: z.string().optional(),
+});
+
+const AppStateArgsSchema = z.object({
+  op: z.enum(['get', 'patch']),
+  patch: z.record(z.string(), z.unknown()).optional(),
+});
+
+const AppHostsArgsSchema = z.object({
+  op: z.enum([
+    'list',
+    'create',
+    'update',
+    'delete',
+    'test',
+    'test_many',
+    'import_ssh_config',
+    'export_bundle',
+    'import_bundle',
+    'known_hosts_list',
+    'known_hosts_remove',
+  ]),
+  alias: z.string().optional(),
+  aliases: z.array(z.string()).optional(),
+  query: z.string().optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+  config_path: z.string().optional(),
+  passphrase: z.string().optional(),
+  bundle: z.unknown().optional(),
+  overwrite: z.boolean().optional(),
+  host_port: z.string().optional(),
+});
+
+const AppKeysArgsSchema = z.object({
+  op: z.enum(['list', 'create', 'update', 'delete']),
+  id: z.string().optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+  force: z.boolean().optional(),
+});
+
+const AppTerminalArgsSchema = z.object({
+  op: z.enum(['list', 'open', 'attach', 'write', 'poll', 'resize', 'close', 'auth_response', 'snapshot']),
+  alias: z.string().optional(),
+  session_id: z.string().optional(),
+  cols: z.number().optional(),
+  rows: z.number().optional(),
+  data: z.string().optional(),
+  after_seq: z.number().optional(),
+  wait_ms: z.number().optional(),
+  responses: z.array(z.string()).optional(),
+});
+
+const AppSftpArgsSchema = z.object({
+  op: z.enum(['ls', 'mkdir', 'remove', 'upload_local', 'upload_base64', 'download_local', 'download_base64']),
+  alias: z.string(),
+  remote_path: z.string().optional(),
+  local_path: z.string().optional(),
+  recursive: z.boolean().optional(),
+  is_dir: z.boolean().optional(),
+  content_base64: z.string().optional(),
+});
+
+const AppTunnelsArgsSchema = z.object({
+  op: z.enum(['list', 'start', 'stop']),
+  alias: z.string().optional(),
+  remote_port: z.number().int().min(1).max(65535).optional(),
+  remote_host: z.string().optional(),
+  local_port: z.number().int().min(0).max(65535).optional(),
+  tunnel_id: z.string().optional(),
+});
+
+const AppClusterArgsSchema = z.object({
+  op: z.enum(['run', 'exec_single']),
+  alias: z.string().optional(),
+  command: z.string(),
+  aliases: z.array(z.string()).optional(),
+  environment: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  timeout_ms: z.number().int().min(100).max(600_000).optional(),
+  max_workers: z.number().int().min(1).max(32).optional(),
+  challenge_id: z.string().optional(),
+  project_path: z.string().optional(),
+});
+
+const AppGrantsArgsSchema = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('get') }),
+  z.object({ op: z.literal('set_global_default'), level: z.enum(['rw', 'ro', 'none']) }),
+  z.object({
+    op: z.literal('set_grant'),
+    project_key: z.string().default('*'),
+    target: z.string().default('*'),
+    level: z.enum(['rw', 'ro', 'deny']),
+  }),
+  z.object({
+    op: z.literal('remove_grant'),
+    project_key: z.string().default('*'),
+    target: z.string().default('*'),
+  }),
+  z.object({
+    op: z.literal('audit_list'),
+    limit: z.number().int().min(1).max(1000).optional(),
+    alias: z.string().optional(),
+    outcome: z.enum(['ok', 'denied', 'needs_confirmation', 'error']).optional(),
+    danger_level: z.enum(['danger', 'warning', 'none']).optional(),
+    query: z.string().optional(),
+  }),
+]);
+
+function parseArgs<T>(schema: z.ZodType<T>, raw: unknown, toolName: string): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((i) => `${i.path.length > 0 ? i.path.join('.') + ': ' : ''}${i.message}`)
+      .join('; ');
+    throw new SshToolError('INVALID_ARGS', `Invalid arguments for ${toolName}: ${details}`);
   }
-  if (reqTrim !== '') return normalizeProjectKey(reqTrim);
-  const envProj = process.env['AGY_SSHTOOL_PROJECT']?.trim();
-  if (envProj) return normalizeProjectKey(envProj);
-  if (fallbackActive && fallbackActive.trim() !== '') return normalizeProjectKey(fallbackActive);
-  return GLOBAL_PROJECT_KEY;
+  return parsed.data;
 }
 
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
 
 const TOOLS: Tool[] = [
   {
-    name: 'ssh_manager',
-    description: `AGY SSH Tool (agy-sshtool) — operate configured remote Linux/SSH servers safely.
+    name: 'ssh_query',
+    description: `AGY SSH Tool (Read-Only Inspect) — inspect configured remote SSH hosts, browse SFTP directories, test reachability, list active tunnels, and run strictly read-only diagnostics.
 
-Security & Authorization Model:
-- Hosts must first be configured in the AGY SSH Tool console (or imported from ~/.ssh/config).
-- Credentials (passwords, passphrases, imported private keys) are AES-256-GCM encrypted at rest and never exposed.
-- Access defaults to global 'rw', with optional per-workspace/per-host ro/rw/deny overrides in the Grants tab.
-- Destructive remote shell commands (rm -rf, mkfs, dd to /dev/, shutdown/reboot, firewall flush, etc.) return NEEDS_CONFIRMATION with a one-time SHA-256 challengeId (5-min TTL). NEVER retry without explicit user approval!
-- All operations execute on REMOTE SSH hosts, never locally. For local commands/files, use local tools.
+Security Model:
+- New installs default to 'ro' (read-only), and 'prod' hosts default to 'none' (denied) until explicitly authorized in open_ssh_console -> Grants.
+- 'exec_readonly' and 'cluster_readonly' ALWAYS enforce the strict read-only command allowlist even on 'rw'-granted hosts; any write/mutating or dangerous command is rejected and must use 'ssh_execute'.
+- All operations target REMOTE SSH hosts only, never local files/shells.
 
 Actions:
 - list_hosts: list configured SSH hosts with effective grant (query?).
+- ls: list entries in a remote directory via SFTP (alias, remote_path?, capped at 300 entries).
+- test: verify SSH connectivity and measure latency (alias).
+- tunnel_list: list active 127.0.0.1 port-forward tunnels authorized for this project.
+- exec_readonly: run a read-only inspection command on one host (alias, command, timeout_ms?).
+- cluster_readonly: run a read-only inspection command concurrently across hosts (command, aliases?/environment?/tags?, timeout_ms?, max_workers?).`,
+    annotations: {
+      title: 'SSH Inspect (Read-Only)',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list_hosts', 'ls', 'test', 'tunnel_list', 'exec_readonly', 'cluster_readonly'],
+          description: 'Read-only SSH inspection action.',
+        },
+        project_path: {
+          type: 'string',
+          description: 'Optional workspace path for grant scoping (converged to active MCP root).',
+        },
+        query: { type: 'string', description: 'Optional fuzzy filter for list_hosts.' },
+        alias: { type: 'string', description: 'Configured SSH host alias from list_hosts.' },
+        remote_path: { type: 'string', description: 'Absolute path on the REMOTE host (for ls, defaults to /).' },
+        command: { type: 'string', description: 'Read-only shell command (for exec_readonly / cluster_readonly).' },
+        timeout_ms: { type: 'number', description: 'Remote command timeout in ms (default 60000).' },
+        aliases: { type: 'array', items: { type: 'string' }, description: 'Target host aliases (for cluster_readonly).' },
+        environment: { type: 'string', description: 'Target environment filter (for cluster_readonly).' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Target tag filters, all must match.' },
+        max_workers: { type: 'number', description: 'Max concurrent hosts for cluster_readonly (1..32, default 8).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'ssh_execute',
+    description: `AGY SSH Tool (Write / Transfer / Tunnel) — execute mutating remote shell commands, cluster operations, SFTP uploads/downloads, and local 127.0.0.1 port-forward tunnels.
+
+Security & Authorization Model:
+- Requires 'rw' grant for write commands, uploads, and tunnels (new installs default to 'ro'; 'prod' hosts default to 'none' until explicitly granted in Grants tab).
+- Destructive shell commands (rm -rf, split rm -r -f, mkfs, dd of=/dev/, shutdown/reboot, firewall flush, inline python/perl/node/sh -c, eval, find -delete, rsync --delete, curl -d/-F/-T, etc.) return NEEDS_CONFIRMATION with a one-time SHA-256 challengeId (5-min TTL). NEVER retry without explicit user approval!
+- Agent SFTP upload/download blocks sensitive local credential and system paths (~/.ssh, ~/.aws, ~/.gnupg, plugin dataDir, ~/.zshrc, /etc, etc.).
+- Operates exclusively on configured REMOTE SSH hosts, never local shells.
+
+Actions:
 - exec: run a shell command on one remote host (alias, command, timeout_ms?, challenge_id?).
 - cluster: run one command concurrently across multiple hosts (command, aliases?/environment?/tags?, timeout_ms?, max_workers?, challenge_id?).
 - upload: upload local file or directory to an absolute remote path (alias, local_path, remote_path, recursive?).
-- download: download a remote file to a local path (alias, remote_path, local_path).
-- ls: list entries in a remote directory via SFTP (alias, remote_path?).
-- tunnel: manage local 127.0.0.1 port-forward tunnels (tunnel_action: start|list|stop, alias?, remote_port?, remote_host?, local_port?, tunnel_id?).
-- test: test SSH reachability and measure latency (alias).`,
+- download: download a remote file from an absolute remote path to a local path (alias, remote_path, local_path).
+- tunnel: manage local 127.0.0.1 port-forward tunnels (tunnel_action: start|list|stop, alias?, remote_port?, remote_host?, local_port?, tunnel_id?).`,
     annotations: {
-      title: 'SSH Manager',
+      title: 'SSH Execute (Write / Transfer / Tunnel)',
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,
@@ -147,23 +301,22 @@ Actions:
       properties: {
         action: {
           type: 'string',
-          enum: ['list_hosts', 'exec', 'cluster', 'upload', 'download', 'ls', 'tunnel', 'test'],
-          description: 'SSH operation to perform.',
+          enum: ['exec', 'cluster', 'upload', 'download', 'tunnel'],
+          description: 'Mutating SSH operation to perform.',
         },
         project_path: {
           type: 'string',
-          description: 'Optional workspace path for grant scoping (auto-resolved from MCP roots).',
+          description: 'Optional workspace path for grant scoping (converged to active MCP root).',
         },
-        query: { type: 'string', description: 'Optional fuzzy filter for list_hosts.' },
-        alias: { type: 'string', description: 'Configured SSH host alias from list_hosts.' },
+        alias: { type: 'string', description: 'Configured SSH host alias from ssh_query(list_hosts).' },
         command: { type: 'string', description: 'Shell command to execute remotely (for exec / cluster).' },
         timeout_ms: { type: 'number', description: 'Remote command timeout in ms (default 60000).' },
         aliases: { type: 'array', items: { type: 'string' }, description: 'Target host aliases (for cluster).' },
         environment: { type: 'string', description: 'Target environment filter (for cluster).' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Target tag filters, all must match (for cluster).' },
-        max_workers: { type: 'number', description: 'Max concurrent hosts for cluster (default 8).' },
+        max_workers: { type: 'number', description: 'Max concurrent hosts for cluster (1..32, default 8).' },
         local_path: { type: 'string', description: 'Absolute local file or directory path on THIS machine (upload/download).' },
-        remote_path: { type: 'string', description: 'Absolute path on the REMOTE host (upload/download/ls).' },
+        remote_path: { type: 'string', description: 'Absolute path on the REMOTE host (upload/download).' },
         recursive: { type: 'boolean', description: 'Upload a local directory recursively (default false).' },
         tunnel_action: { type: 'string', enum: ['start', 'list', 'stop'], description: 'Tunnel sub-action.' },
         remote_port: { type: 'number', description: 'Remote target port (1..65535) for tunnel start.' },
@@ -206,7 +359,7 @@ Actions:
       ui: { resourceUri: APP_RESOURCE_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'SSH Tool' },
+          { type: 'aux_pane', title: 'SSH Tool', hideFloatingComposer: true },
           { type: 'global', title: 'SSH Tool' },
         ],
       },
@@ -235,7 +388,7 @@ Actions:
   },
   {
     name: 'app_hosts',
-    description: 'Manage SSH hosts, connection tests, ~/.ssh/config import, and encrypted export/import.',
+    description: 'Manage SSH hosts, known host fingerprints, connection tests, ~/.ssh/config import, and encrypted export/import.',
     annotations: {
       title: 'Manage SSH Hosts',
       readOnlyHint: false,
@@ -248,7 +401,19 @@ Actions:
       properties: {
         op: {
           type: 'string',
-          enum: ['list', 'create', 'update', 'delete', 'test', 'test_many', 'import_ssh_config', 'export_bundle', 'import_bundle'],
+          enum: [
+            'list',
+            'create',
+            'update',
+            'delete',
+            'test',
+            'test_many',
+            'import_ssh_config',
+            'export_bundle',
+            'import_bundle',
+            'known_hosts_list',
+            'known_hosts_remove',
+          ],
         },
         alias: { type: 'string' },
         aliases: { type: 'array', items: { type: 'string' } },
@@ -258,6 +423,7 @@ Actions:
         passphrase: { type: 'string' },
         bundle: { type: 'object' },
         overwrite: { type: 'boolean' },
+        host_port: { type: 'string' },
       },
       required: ['op'],
     },
@@ -279,6 +445,7 @@ Actions:
         op: { type: 'string', enum: ['list', 'create', 'update', 'delete'] },
         id: { type: 'string' },
         payload: { type: 'object' },
+        force: { type: 'boolean' },
       },
       required: ['op'],
     },
@@ -433,7 +600,14 @@ function okApp(data: unknown) {
 
 function errApp(err: unknown) {
   if (err instanceof SshToolError) {
-    const payload = { ok: false, code: err.code, error: err.message, details: err.details };
+    const payload = {
+      ok: false,
+      code: err.code,
+      error: err.message,
+      ...(err.details ? { details: err.details } : {}),
+      ...(err.details?.challengeId ? { challengeId: err.details.challengeId } : {}),
+      ...(err.details?.reason ? { reason: err.details.reason } : {}),
+    };
     return {
       isError: true,
       content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
@@ -462,7 +636,7 @@ function buildFullPanelState(service: SshToolService, roots: string[], initial?:
   return {
     hosts,
     keys: service.store.hosts.listKeys(),
-    tunnels: service.engine.listTunnels(),
+    tunnels: service.listTunnels(activeProject),
     terminals: service.engine.terminals.list(),
     grants: service.store.grants.getConfig(),
     uiState,
@@ -478,9 +652,21 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
   const service = new SshToolService(store);
 
   const server = new Server(
-    { name: 'agy-sshtool', version: '1.0.4' },
+    { name: 'agy-sshtool', version: PKG_VERSION },
     { capabilities: { tools: {}, resources: {} } },
   );
+
+  const rootsResolver = createRootsResolver(server);
+
+  const resolveActiveProject = async (requested?: string): Promise<{ roots: string[]; projectKey: string }> => {
+    const roots = await rootsResolver.getRoots();
+    const ui = service.store.uiState.get();
+    const projectKey = resolveModelProjectPath(requested, roots, {
+      envProject: process.env['AGY_SSHTOOL_PROJECT'],
+      fallbackActive: ui.activeProject,
+    });
+    return { roots, projectKey };
+  };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
@@ -512,25 +698,37 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
     };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const name = req.params.name;
-    const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+    const rawArgs = (req.params.arguments ?? {}) as Record<string, unknown>;
+    const signal = extra?.signal;
 
     try {
-      if (name === 'ssh_manager') {
-        const roots = await listClientRoots(server);
-        const ui = service.store.uiState.get();
-        const projectKey = resolveModelProjectPath(args['project_path'] as string | undefined, roots, ui.activeProject);
-        const res = await handleSshToolAction(service, args as unknown as SshToolActionArgs, projectKey);
+      // --- Model tools ---
+      if (name === 'ssh_query') {
+        const parsed = parseArgs(SshQueryArgsSchema, rawArgs, 'ssh_query');
+        const { projectKey } = await resolveActiveProject(parsed.project_path);
+        const res = await handleSshQueryAction(service, parsed as SshQueryActionArgs, projectKey, signal);
         return {
           content: [{ type: 'text' as const, text: res.text }],
-          structuredContent: { ok: true, data: res.data },
+          structuredContent: { ok: true, ...res.summary },
+        };
+      }
+
+      if (name === 'ssh_execute') {
+        const parsed = parseArgs(SshExecuteArgsSchema, rawArgs, 'ssh_execute');
+        const { projectKey } = await resolveActiveProject(parsed.project_path);
+        const res = await handleSshExecuteAction(service, parsed as SshExecuteActionArgs, projectKey, signal);
+        return {
+          content: [{ type: 'text' as const, text: res.text }],
+          structuredContent: { ok: true, ...res.summary },
         };
       }
 
       if (name === 'open_ssh_console') {
-        const roots = await listClientRoots(server);
-        const state = buildFullPanelState(service, roots, args);
+        const parsed = parseArgs(OpenConsoleArgsSchema, rawArgs, 'open_ssh_console');
+        const roots = await rootsResolver.getRoots();
+        const state = buildFullPanelState(service, roots, parsed as Record<string, unknown>);
         return {
           content: [
             {
@@ -544,28 +742,28 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
 
       // --- App-only tool handlers ---
       if (name === 'app_state') {
-        const roots = await listClientRoots(server);
-        if (args['op'] === 'patch' && args['patch'] && typeof args['patch'] === 'object') {
-          const updated = service.store.uiState.patch(args['patch'] as Partial<UiState>);
+        const parsed = parseArgs(AppStateArgsSchema, rawArgs, 'app_state');
+        const roots = await rootsResolver.getRoots();
+        if (parsed.op === 'patch' && parsed.patch) {
+          const updated = service.store.uiState.patch(parsed.patch as Partial<UiState>);
           service.engine.setConnectTimeout(updated.connectTimeoutMs);
         }
         return okApp(buildFullPanelState(service, roots));
       }
 
       if (name === 'app_hosts') {
-        const op = String(args['op']);
-        const roots = await listClientRoots(server);
-        const activeProject = roots[0] ?? service.store.uiState.get().activeProject;
+        const parsed = parseArgs(AppHostsArgsSchema, rawArgs, 'app_hosts');
+        const { projectKey: activeProject } = await resolveActiveProject();
 
-        if (op === 'list') {
-          const hosts = service.store.hosts.list(args['query'] as string | undefined).map((h) => ({
+        if (parsed.op === 'list') {
+          const hosts = service.store.hosts.list(parsed.query).map((h) => ({
             ...service.store.hosts.panelSummarize(h),
             effectiveGrant: service.effectiveGrant(activeProject, h.alias),
           }));
           return okApp({ hosts });
         }
-        if (op === 'create') {
-          const entry = service.store.hosts.create(args['payload'] as HostPayload);
+        if (parsed.op === 'create') {
+          const entry = service.store.hosts.create((parsed.payload ?? {}) as unknown as HostPayload);
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
@@ -577,9 +775,12 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
           });
           return okApp({ host: service.store.hosts.panelSummarize(entry) });
         }
-        if (op === 'update') {
-          const alias = String(args['alias'] ?? '');
-          const { entry, connectionChanged } = service.store.hosts.update(alias, args['payload'] as HostPayload);
+        if (parsed.op === 'update') {
+          const alias = parsed.alias ?? '';
+          const { entry, connectionChanged } = service.store.hosts.update(
+            alias,
+            (parsed.payload ?? {}) as unknown as HostPayload,
+          );
           if (connectionChanged) service.engine.dropAlias(alias);
           service.store.audit.record({
             actor: 'console',
@@ -592,8 +793,8 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
           });
           return okApp({ host: service.store.hosts.panelSummarize(entry), connectionChanged });
         }
-        if (op === 'delete') {
-          const alias = String(args['alias'] ?? '');
+        if (parsed.op === 'delete') {
+          const alias = parsed.alias ?? '';
           service.engine.dropAlias(alias);
           const deleted = service.store.hosts.delete(alias);
           service.store.audit.record({
@@ -606,314 +807,350 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
           });
           return okApp({ deleted });
         }
-        if (op === 'test') {
-          const alias = String(args['alias'] ?? '');
+        if (parsed.op === 'test') {
+          const alias = parsed.alias ?? '';
           const result = await service.testHost(alias, activeProject, 'console');
           return okApp({ alias, result });
         }
-        if (op === 'test_many') {
-          const aliases = Array.isArray(args['aliases']) ? (args['aliases'] as string[]) : [];
+        if (parsed.op === 'test_many') {
+          const aliases = parsed.aliases ?? [];
           const results: Record<string, unknown> = {};
           await Promise.all(
             aliases.map(async (a) => {
-              results[a] = await service.testHost(a, activeProject, 'console');
+              try {
+                results[a] = await service.testHost(a, activeProject, 'console');
+              } catch (err) {
+                results[a] = { ok: false, error: err instanceof Error ? err.message : String(err) };
+              }
             }),
           );
           return okApp({ results });
         }
-        if (op === 'import_ssh_config') {
-          const res = service.store.hosts.importFromSshConfig(args['config_path'] as string | undefined);
+        if (parsed.op === 'import_ssh_config') {
+          const res = service.store.hosts.importFromSshConfig(parsed.config_path);
+          const warnParts: string[] = [];
+          if (res.securityWarnings && res.securityWarnings.proxyCommandAliases.length > 0) {
+            warnParts.push(`proxyCommand=[${res.securityWarnings.proxyCommandAliases.join(',')}]`);
+          }
+          if (res.securityWarnings && res.securityWarnings.forwardAgentAliases.length > 0) {
+            warnParts.push(`forwardAgent=[${res.securityWarnings.forwardAgentAliases.join(',')}]`);
+          }
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
             action: 'import_ssh_config',
-            dangerLevel: 'none',
+            dangerLevel: warnParts.length > 0 ? 'warning' : 'none',
             outcome: 'ok',
-            detail: `imported=${res.imported.length}, skipped=${res.skipped.length}`,
+            detail: `imported=${res.imported.length}, skipped=${res.skipped.length}${warnParts.length > 0 ? '; warnings: ' + warnParts.join(' ') : ''}`,
           });
           return okApp(res);
         }
-        if (op === 'export_bundle') {
-          const bundle = service.store.hosts.exportEncrypted(String(args['passphrase'] ?? ''));
+        if (parsed.op === 'export_bundle') {
+          const bundle = service.store.hosts.exportEncrypted(parsed.passphrase ?? '');
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'export_bundle',
+            dangerLevel: 'warning',
+            outcome: 'ok',
+            detail: `exported encrypted backup (${service.store.hosts.list().length} hosts, ${service.store.hosts.listKeys().length} keys)`,
+          });
           return okApp({ bundle });
         }
-        if (op === 'import_bundle') {
-          const res = service.store.hosts.importEncrypted(
-            args['bundle'],
-            String(args['passphrase'] ?? ''),
-            args['overwrite'] === true,
-          );
+        if (parsed.op === 'import_bundle') {
+          const res = service.store.hosts.importEncrypted(parsed.bundle, parsed.passphrase ?? '', parsed.overwrite === true);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'import_bundle',
+            dangerLevel: 'warning',
+            outcome: 'ok',
+            detail: `importedHosts=${res.importedHosts}, importedKeys=${res.importedKeys}, skipped=${res.skippedHosts.length}`,
+          });
           return okApp(res);
         }
-        throw new SshToolError('INVALID_ARGS', `Unknown app_hosts op: ${op}`);
+        if (parsed.op === 'known_hosts_list') {
+          return okApp({ entries: service.store.knownHosts.list() });
+        }
+        if (parsed.op === 'known_hosts_remove') {
+          const hostPort = parsed.host_port ?? '';
+          const removed = service.store.knownHosts.removeByHostPort(hostPort);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'known_host_remove',
+            command: hostPort,
+            dangerLevel: 'warning',
+            outcome: removed ? 'ok' : 'error',
+          });
+          return okApp({ removed });
+        }
       }
 
       if (name === 'app_keys') {
-        const op = String(args['op']);
-        if (op === 'list') return okApp({ keys: service.store.hosts.listKeys() });
-        if (op === 'create') return okApp({ key: service.store.hosts.createKey(args['payload'] as SshKeyPayload) });
-        if (op === 'update') {
-          return okApp({ key: service.store.hosts.updateKey(String(args['id'] ?? ''), args['payload'] as SshKeyPayload) });
+        const parsed = parseArgs(AppKeysArgsSchema, rawArgs, 'app_keys');
+        if (parsed.op === 'list') return okApp({ keys: service.store.hosts.listKeys() });
+
+        const { projectKey: activeProject } = await resolveActiveProject();
+        if (parsed.op === 'create') {
+          const key = service.store.hosts.createKey((parsed.payload ?? {}) as unknown as SshKeyPayload);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'key_create',
+            command: key.name,
+            dangerLevel: 'none',
+            outcome: 'ok',
+            detail: `${key.id} (${key.source})`,
+          });
+          return okApp({ key });
         }
-        if (op === 'delete') return okApp({ deleted: service.store.hosts.deleteKey(String(args['id'] ?? '')) });
-        throw new SshToolError('INVALID_ARGS', `Unknown app_keys op: ${op}`);
+        if (parsed.op === 'update') {
+          const key = service.store.hosts.updateKey(parsed.id ?? '', (parsed.payload ?? {}) as unknown as SshKeyPayload);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'key_update',
+            command: key.name,
+            dangerLevel: 'warning',
+            outcome: 'ok',
+            detail: `${key.id} (affected hosts: ${key.usedBy.join(',') || 'none'})`,
+          });
+          return okApp({ key });
+        }
+        if (parsed.op === 'delete') {
+          const keyId = parsed.id ?? '';
+          const deleted = service.store.hosts.deleteKey(keyId, { force: parsed.force === true });
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'key_delete',
+            command: keyId,
+            dangerLevel: 'warning',
+            outcome: deleted ? 'ok' : 'error',
+          });
+          return okApp({ deleted });
+        }
       }
 
       if (name === 'app_terminal') {
-        const op = String(args['op']);
-        const roots = await listClientRoots(server);
-        const activeProject = roots[0] ?? service.store.uiState.get().activeProject;
+        const parsed = parseArgs(AppTerminalArgsSchema, rawArgs, 'app_terminal');
 
-        if (op === 'list') return okApp({ sessions: service.engine.terminals.list() });
-        if (op === 'open') {
-          const alias = String(args['alias'] ?? '');
-          if (!service.store.hosts.find(alias)) {
-            throw new SshToolError('NOT_FOUND', `Host '${alias}' not found`);
-          }
-          const info = await service.engine.terminals.open(
-            alias,
-            typeof args['cols'] === 'number' ? args['cols'] : 100,
-            typeof args['rows'] === 'number' ? args['rows'] : 28,
+        // Hot-path optimization: NEVER invoke roots/list on keystrokes (write) or 450ms polls!
+        if (parsed.op === 'list') return okApp({ sessions: service.engine.terminals.list() });
+        if (parsed.op === 'attach') {
+          const res = service.engine.terminals.attach(parsed.session_id ?? '', parsed.cols, parsed.rows);
+          if (!res) throw new SshToolError('NOT_FOUND', 'Terminal session expired or closed');
+          return okApp(res);
+        }
+        if (parsed.op === 'write') {
+          const ok = service.engine.terminals.write(parsed.session_id ?? '', parsed.data ?? '');
+          return okApp({ written: ok });
+        }
+        if (parsed.op === 'poll') {
+          const res = await service.engine.terminals.poll(
+            parsed.session_id ?? '',
+            parsed.after_seq ?? 0,
+            parsed.wait_ms ?? 400,
           );
-          service.store.audit.record({
-            actor: 'console',
+          if (!res) throw new SshToolError('NOT_FOUND', 'Terminal session expired or closed');
+          return okApp(res);
+        }
+        if (parsed.op === 'resize') {
+          const ok = service.engine.terminals.resize(parsed.session_id ?? '', parsed.cols ?? 100, parsed.rows ?? 28);
+          return okApp({ resized: ok });
+        }
+        if (parsed.op === 'auth_response') {
+          const ok = service.engine.terminals.submitAuth(parsed.session_id ?? '', parsed.responses ?? []);
+          return okApp({ submitted: ok });
+        }
+        if (parsed.op === 'snapshot') {
+          const text = service.engine.terminals.getScrollbackText(parsed.session_id ?? '');
+          return okApp({ text });
+        }
+
+        // Only open/close need projectKey resolution for grants & audit
+        const { projectKey: activeProject } = await resolveActiveProject();
+        if (parsed.op === 'open') {
+          const info = await service.openTerminal(parsed.alias ?? '', parsed.cols ?? 100, parsed.rows ?? 28, {
             projectKey: activeProject,
-            action: 'terminal_open',
-            alias,
-            dangerLevel: 'none',
-            outcome: 'ok',
-            detail: info.sessionId,
+            actor: 'console',
           });
           return okApp(info);
         }
-        if (op === 'attach') {
-          const res = service.engine.terminals.attach(
-            String(args['session_id'] ?? ''),
-            typeof args['cols'] === 'number' ? args['cols'] : undefined,
-            typeof args['rows'] === 'number' ? args['rows'] : undefined,
-          );
-          if (!res) throw new SshToolError('NOT_FOUND', 'Terminal session expired or closed');
-          return okApp(res);
-        }
-        if (op === 'write') {
-          const ok = service.engine.terminals.write(String(args['session_id'] ?? ''), String(args['data'] ?? ''));
-          return okApp({ written: ok });
-        }
-        if (op === 'poll') {
-          const res = await service.engine.terminals.poll(
-            String(args['session_id'] ?? ''),
-            typeof args['after_seq'] === 'number' ? args['after_seq'] : 0,
-            typeof args['wait_ms'] === 'number' ? args['wait_ms'] : 400,
-          );
-          if (!res) throw new SshToolError('NOT_FOUND', 'Terminal session expired or closed');
-          return okApp(res);
-        }
-        if (op === 'resize') {
-          const ok = service.engine.terminals.resize(
-            String(args['session_id'] ?? ''),
-            Number(args['cols'] ?? 100),
-            Number(args['rows'] ?? 28),
-          );
-          return okApp({ resized: ok });
-        }
-        if (op === 'auth_response') {
-          const responses = Array.isArray(args['responses']) ? (args['responses'] as string[]) : [];
-          const ok = service.engine.terminals.submitAuth(String(args['session_id'] ?? ''), responses);
-          return okApp({ submitted: ok });
-        }
-        if (op === 'close') {
-          const sid = String(args['session_id'] ?? '');
-          const closed = service.engine.terminals.close(sid);
-          service.store.audit.record({
-            actor: 'console',
+        if (parsed.op === 'close') {
+          const closed = service.closeTerminal(parsed.session_id ?? '', {
             projectKey: activeProject,
-            action: 'terminal_close',
-            dangerLevel: 'none',
-            outcome: 'ok',
-            detail: sid,
+            actor: 'console',
           });
           return okApp({ closed });
         }
-        if (op === 'snapshot') {
-          const text = service.engine.terminals.getScrollbackText(String(args['session_id'] ?? ''));
-          return okApp({ text });
-        }
-        throw new SshToolError('INVALID_ARGS', `Unknown app_terminal op: ${op}`);
       }
 
       if (name === 'app_sftp') {
-        const op = String(args['op']);
-        const alias = String(args['alias'] ?? '');
-        const roots = await listClientRoots(server);
-        const activeProject = roots[0] ?? service.store.uiState.get().activeProject;
+        const parsed = parseArgs(AppSftpArgsSchema, rawArgs, 'app_sftp');
+        const { projectKey: activeProject } = await resolveActiveProject();
 
-        if (op === 'ls') {
-          const remotePath = String(args['remote_path'] ?? '/').trim() || '/';
-          const entries = await service.ls(alias, remotePath, { projectKey: activeProject, actor: 'console' });
-          return okApp({ path: remotePath, entries });
-        }
-        if (op === 'mkdir') {
-          const remotePath = String(args['remote_path'] ?? '');
-          await service.engine.mkdir(alias, remotePath);
-          service.store.audit.record({
-            actor: 'console',
+        if (parsed.op === 'ls') {
+          const remotePath = parsed.remote_path?.trim() || '/';
+          const res = await service.lsDetailed(parsed.alias, remotePath, {
             projectKey: activeProject,
-            action: 'sftp_mkdir',
-            alias,
-            command: remotePath,
-            dangerLevel: 'warning',
-            outcome: 'ok',
-          });
-          return okApp({ created: remotePath });
-        }
-        if (op === 'remove') {
-          const remotePath = String(args['remote_path'] ?? '');
-          await service.engine.removeRemote(alias, remotePath, args['is_dir'] === true);
-          service.store.audit.record({
             actor: 'console',
-            projectKey: activeProject,
-            action: 'sftp_remove',
-            alias,
-            command: remotePath,
-            dangerLevel: 'warning',
-            outcome: 'ok',
+            maxEntries: 2000,
           });
-          return okApp({ removed: remotePath });
+          return okApp(res);
         }
-        if (op === 'upload_local') {
-          const res = await service.upload(alias, String(args['local_path'] ?? ''), String(args['remote_path'] ?? ''), {
-            recursive: args['recursive'] === true,
+        if (parsed.op === 'mkdir') {
+          const created = await service.mkdir(parsed.alias, parsed.remote_path ?? '', {
+            projectKey: activeProject,
+            actor: 'console',
+          });
+          return okApp({ created });
+        }
+        if (parsed.op === 'remove') {
+          const removed = await service.removeRemote(parsed.alias, parsed.remote_path ?? '', parsed.is_dir === true, {
+            projectKey: activeProject,
+            actor: 'console',
+          });
+          return okApp({ removed });
+        }
+        if (parsed.op === 'upload_local') {
+          const res = await service.upload(parsed.alias, parsed.local_path ?? '', parsed.remote_path ?? '', {
+            recursive: parsed.recursive === true,
             projectKey: activeProject,
             actor: 'console',
           });
           return okApp(res);
         }
-        if (op === 'upload_base64') {
-          const remotePath = String(args['remote_path'] ?? '');
-          const buf = Buffer.from(String(args['content_base64'] ?? ''), 'base64');
-          const res = await service.engine.uploadBuffer(alias, remotePath, buf);
-          service.store.audit.record({
-            actor: 'console',
-            projectKey: activeProject,
-            action: 'upload',
-            alias,
-            command: `browser -> ${remotePath}`,
-            dangerLevel: 'warning',
-            outcome: 'ok',
-            detail: `${res.bytes} bytes`,
-          });
-          return okApp(res);
-        }
-        if (op === 'download_local') {
-          const res = await service.download(alias, String(args['remote_path'] ?? ''), String(args['local_path'] ?? ''), {
+        if (parsed.op === 'upload_base64') {
+          const res = await service.uploadBuffer(parsed.alias, parsed.remote_path ?? '', parsed.content_base64 ?? '', {
             projectKey: activeProject,
             actor: 'console',
           });
           return okApp(res);
         }
-        if (op === 'download_base64') {
-          const remotePath = String(args['remote_path'] ?? '');
-          const res = await service.engine.downloadBuffer(alias, remotePath);
-          service.store.audit.record({
-            actor: 'console',
+        if (parsed.op === 'download_local') {
+          const res = await service.download(parsed.alias, parsed.remote_path ?? '', parsed.local_path ?? '', {
             projectKey: activeProject,
-            action: 'download',
-            alias,
-            command: `${remotePath} -> browser`,
-            dangerLevel: 'none',
-            outcome: 'ok',
-            detail: `${res.bytes} bytes`,
+            actor: 'console',
+          });
+          return okApp(res);
+        }
+        if (parsed.op === 'download_base64') {
+          const res = await service.downloadBuffer(parsed.alias, parsed.remote_path ?? '', {
+            projectKey: activeProject,
+            actor: 'console',
           });
           return okApp({ bytes: res.bytes, content_base64: res.data.toString('base64') });
         }
-        throw new SshToolError('INVALID_ARGS', `Unknown app_sftp op: ${op}`);
       }
 
       if (name === 'app_tunnels') {
-        const op = String(args['op']);
-        const roots = await listClientRoots(server);
-        const activeProject = roots[0] ?? service.store.uiState.get().activeProject;
-        if (op === 'list') return okApp({ tunnels: service.engine.listTunnels() });
-        if (op === 'start') {
-          const info = await service.startTunnel(String(args['alias'] ?? ''), {
-            remotePort: Number(args['remote_port']),
-            remoteHost: args['remote_host'] as string | undefined,
-            localPort: typeof args['local_port'] === 'number' ? args['local_port'] : undefined,
+        const parsed = parseArgs(AppTunnelsArgsSchema, rawArgs, 'app_tunnels');
+        const { projectKey: activeProject } = await resolveActiveProject();
+        if (parsed.op === 'list') return okApp({ tunnels: service.listTunnels(activeProject) });
+        if (parsed.op === 'start') {
+          if (!parsed.alias || parsed.remote_port === undefined) {
+            throw new SshToolError('INVALID_ARGS', 'app_tunnels start requires alias and remote_port');
+          }
+          const info = await service.startTunnel(parsed.alias, {
+            remotePort: parsed.remote_port,
+            remoteHost: parsed.remote_host,
+            localPort: parsed.local_port,
             projectKey: activeProject,
             actor: 'console',
           });
           return okApp({ tunnel: info });
         }
-        if (op === 'stop') {
-          const stopped = service.stopTunnel(String(args['tunnel_id'] ?? ''), activeProject, 'console');
+        if (parsed.op === 'stop') {
+          const stopped = service.stopTunnel(parsed.tunnel_id ?? '', activeProject, 'console');
           return okApp({ stopped });
         }
-        throw new SshToolError('INVALID_ARGS', `Unknown app_tunnels op: ${op}`);
       }
 
       if (name === 'app_cluster') {
-        const op = String(args['op']);
-        const roots = await listClientRoots(server);
-        const projectKey = resolveModelProjectPath(
-          args['project_path'] as string | undefined,
-          roots,
-          service.store.uiState.get().activeProject,
-        );
-        if (op === 'exec_single') {
-          const res = await service.exec(String(args['alias'] ?? ''), String(args['command'] ?? ''), {
+        const parsed = parseArgs(AppClusterArgsSchema, rawArgs, 'app_cluster');
+        const { projectKey } = await resolveActiveProject(parsed.project_path);
+        if (parsed.op === 'exec_single') {
+          const res = await service.exec(parsed.alias ?? '', parsed.command, {
             projectKey,
             actor: 'console',
-            timeoutMs: typeof args['timeout_ms'] === 'number' ? args['timeout_ms'] : undefined,
-            challengeId: args['challenge_id'] as string | undefined,
+            timeoutMs: parsed.timeout_ms,
+            challengeId: parsed.challenge_id,
+            signal,
           });
           return okApp(res);
         }
-        if (op === 'run') {
+        if (parsed.op === 'run') {
           const results = await service.cluster({
-            command: String(args['command'] ?? ''),
-            aliases: args['aliases'] as string[] | undefined,
-            environment: args['environment'] as string | undefined,
-            tags: args['tags'] as string[] | undefined,
-            timeoutMs: typeof args['timeout_ms'] === 'number' ? args['timeout_ms'] : undefined,
-            maxWorkers: typeof args['max_workers'] === 'number' ? args['max_workers'] : undefined,
+            command: parsed.command,
+            aliases: parsed.aliases,
+            environment: parsed.environment,
+            tags: parsed.tags,
+            timeoutMs: parsed.timeout_ms,
+            maxWorkers: parsed.max_workers,
             projectKey,
             actor: 'console',
-            challengeId: args['challenge_id'] as string | undefined,
+            challengeId: parsed.challenge_id,
+            signal,
           });
           return okApp({ results });
         }
-        throw new SshToolError('INVALID_ARGS', `Unknown app_cluster op: ${op}`);
       }
 
       if (name === 'app_grants') {
-        const op = String(args['op']);
-        if (op === 'get') return okApp({ grants: service.store.grants.getConfig() });
-        if (op === 'set_global_default') {
-          const level = String(args['level'] ?? 'rw') as GrantLevel;
-          return okApp({ grants: service.store.grants.setGlobalDefault(level) });
-        }
-        if (op === 'set_grant') {
-          const pk = String(args['project_key'] ?? '*');
-          const target = String(args['target'] ?? '*');
-          const level = String(args['level'] ?? 'rw') as GrantRuleValue;
-          return okApp({ grants: service.store.grants.setGrant(pk, target, level) });
-        }
-        if (op === 'remove_grant') {
-          const pk = String(args['project_key'] ?? '*');
-          const target = String(args['target'] ?? '*');
-          return okApp({ grants: service.store.grants.removeGrant(pk, target) });
-        }
-        if (op === 'audit_list') {
+        const parsed = parseArgs(AppGrantsArgsSchema, rawArgs, 'app_grants');
+        if (parsed.op === 'get') return okApp({ grants: service.store.grants.getConfig() });
+        if (parsed.op === 'audit_list') {
           const entries = service.store.audit.list({
-            limit: typeof args['limit'] === 'number' ? args['limit'] : 200,
-            alias: args['alias'] as string | undefined,
-            outcome: args['outcome'] as 'ok' | 'denied' | 'needs_confirmation' | 'error' | undefined,
-            dangerLevel: args['danger_level'] as 'danger' | 'warning' | 'none' | undefined,
-            query: args['query'] as string | undefined,
+            limit: parsed.limit ?? 200,
+            alias: parsed.alias,
+            outcome: parsed.outcome,
+            dangerLevel: parsed.danger_level,
+            query: parsed.query,
           });
           return okApp({ entries });
         }
-        throw new SshToolError('INVALID_ARGS', `Unknown app_grants op: ${op}`);
+
+        const { projectKey: activeProject } = await resolveActiveProject();
+        if (parsed.op === 'set_global_default') {
+          const grants = service.store.grants.setGlobalDefault(parsed.level);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'grant_global_default',
+            command: parsed.level,
+            dangerLevel: parsed.level === 'rw' ? 'warning' : 'none',
+            outcome: 'ok',
+          });
+          return okApp({ grants });
+        }
+        if (parsed.op === 'set_grant') {
+          const grants = service.store.grants.setGrant(parsed.project_key, parsed.target, parsed.level);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'grant_set',
+            alias: parsed.target,
+            command: `${parsed.project_key} -> ${parsed.target} = ${parsed.level}`,
+            dangerLevel: parsed.level === 'rw' ? 'warning' : 'none',
+            outcome: 'ok',
+          });
+          return okApp({ grants });
+        }
+        if (parsed.op === 'remove_grant') {
+          const grants = service.store.grants.removeGrant(parsed.project_key, parsed.target);
+          service.store.audit.record({
+            actor: 'console',
+            projectKey: activeProject,
+            action: 'grant_remove',
+            alias: parsed.target,
+            command: `${parsed.project_key} -> ${parsed.target}`,
+            dangerLevel: 'none',
+            outcome: 'ok',
+          });
+          return okApp({ grants });
+        }
       }
 
       throw new SshToolError('INVALID_ARGS', `Unknown tool: ${name}`);
@@ -926,35 +1163,15 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
 }
 
 async function main(): Promise<void> {
-  const dataDir = parseCliDataDir(process.argv.slice(2));
+  const dataDir = parseCliFlag(process.argv.slice(2), '--data-dir');
   const { server, service } = createSshToolServer(dataDir);
   const transport = new StdioServerTransport();
 
-  const cleanup = (): void => {
+  setupGracefulShutdown(() => {
     service.dispose();
-  };
-  process.on('SIGINT', () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    cleanup();
-    process.exit(0);
   });
 
   await server.connect(transport);
-}
-
-function isDirectEntrypoint(argv1: string | undefined, metaUrl: string): boolean {
-  if (!argv1) return false;
-  const selfPath = path.resolve(fileURLToPath(metaUrl));
-  const resolvedArgv = path.resolve(argv1);
-  if (resolvedArgv === selfPath) return true;
-  try {
-    return fs.realpathSync(resolvedArgv) === fs.realpathSync(selfPath);
-  } catch {
-    return false;
-  }
 }
 
 if (isDirectEntrypoint(process.argv[1], import.meta.url)) {

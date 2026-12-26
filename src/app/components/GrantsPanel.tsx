@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Plus, Save, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Plus, Save, ShieldAlert, Trash2 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
 import type { GrantsConfig, SshPanelHostSummary, UiState } from '../types';
@@ -10,6 +10,7 @@ interface Props {
   hosts: SshPanelHostSummary[];
   uiState: UiState;
   activeProject: string;
+  initialAlias?: string;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
@@ -20,15 +21,29 @@ export const GrantsPanel: React.FC<Props> = ({
   hosts,
   uiState,
   activeProject,
+  initialAlias,
   onRefresh,
   onNotify,
 }) => {
   const t = useT(lang);
   const [projectKey, setProjectKey] = useState(activeProject || '*');
-  const [target, setTarget] = useState('*');
+  const [target, setTarget] = useState(initialAlias || '*');
   const [level, setLevel] = useState<'rw' | 'ro' | 'deny'>('ro');
   const [connectTimeoutMs, setConnectTimeoutMs] = useState(String(uiState.connectTimeoutMs));
   const [terminalFontFamily, setTerminalFontFamily] = useState(uiState.terminalFontFamily);
+
+  useEffect(() => {
+    setProjectKey(activeProject || '*');
+  }, [activeProject]);
+
+  useEffect(() => {
+    if (initialAlias) setTarget(initialAlias);
+  }, [initialAlias]);
+
+  useEffect(() => {
+    setConnectTimeoutMs(String(uiState.connectTimeoutMs));
+    setTerminalFontFamily(uiState.terminalFontFamily);
+  }, [uiState.connectTimeoutMs, uiState.terminalFontFamily]);
 
   const handleGlobalDefault = async (next: 'rw' | 'ro' | 'none') => {
     const res = await bridge.callTool('app_grants', { op: 'set_global_default', level: next });
@@ -104,14 +119,30 @@ export const GrantsPanel: React.FC<Props> = ({
           </div>
           <select
             className="select"
-            style={{ width: 140 }}
+            style={{ width: 155 }}
             value={grants.globalDefault}
             onChange={(e) => void handleGlobalDefault(e.target.value as 'rw' | 'ro' | 'none')}
           >
-            <option value="rw">rw (Read-Write)</option>
             <option value="ro">ro (Read-Only)</option>
             <option value="none">none (Strict)</option>
+            <option value="rw">rw (Read-Write)</option>
           </select>
+        </div>
+        <div
+          style={{
+            marginTop: 8,
+            padding: '7px 10px',
+            borderRadius: 6,
+            background: 'var(--bg-warning)',
+            color: 'var(--text-warning)',
+            fontSize: 11.5,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <ShieldAlert size={14} style={{ flexShrink: 0 }} />
+          <span>{t.grants.prodNotice}</span>
         </div>
       </div>
 

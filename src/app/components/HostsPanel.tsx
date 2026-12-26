@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Download,
@@ -17,12 +18,13 @@ import {
 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
-import type { ImportConfigResult, SshKeySummary, SshPanelHostSummary, TestResult } from '../types';
+import type { HostKeyPolicy, ImportConfigResult, SshKeySummary, SshPanelHostSummary, TestResult } from '../types';
 
 interface Props {
   lang: Lang;
   hosts: SshPanelHostSummary[];
   keys: SshKeySummary[];
+  initialAlias?: string;
   onRefresh: () => Promise<void>;
   onOpenTerminal: (alias: string) => void;
   onOpenSftp: (alias: string) => void;
@@ -40,8 +42,12 @@ interface HostFormState {
   keyPath: string;
   privateKey: string;
   passphrase: string;
+  clearPassphrase: boolean;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
   password: string;
   agentPath: string;
+  hostKeyPolicy: HostKeyPolicy;
   proxyJump: string;
   proxyCommand: string;
   forwardAgent: boolean;
@@ -62,8 +68,12 @@ const EMPTY_FORM: HostFormState = {
   keyPath: '~/.ssh/id_ed25519',
   privateKey: '',
   passphrase: '',
+  clearPassphrase: false,
+  hasPrivateKey: false,
+  hasPassphrase: false,
   password: '',
   agentPath: '',
+  hostKeyPolicy: 'tofu',
   proxyJump: '',
   proxyCommand: '',
   forwardAgent: false,
@@ -77,13 +87,14 @@ export const HostsPanel: React.FC<Props> = ({
   lang,
   hosts,
   keys,
+  initialAlias,
   onRefresh,
   onOpenTerminal,
   onOpenSftp,
   onNotify,
 }) => {
   const t = useT(lang);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialAlias ?? '');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
@@ -103,6 +114,17 @@ export const HostsPanel: React.FC<Props> = ({
   const [backupPass, setBackupPass] = useState('');
   const [backupJson, setBackupJson] = useState('');
   const [backupOverwrite, setBackupOverwrite] = useState(false);
+
+  useEffect(() => {
+    if (initialAlias) setSearch(initialAlias);
+  }, [initialAlias]);
+
+  const closeBackupModal = () => {
+    setBackupOpen(false);
+    setBackupPass('');
+    setBackupJson('');
+    setBackupOverwrite(false);
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -134,6 +156,9 @@ export const HostsPanel: React.FC<Props> = ({
   }, [filtered]);
 
   const openEdit = (h: SshPanelHostSummary) => {
+    // CRITICAL: never prefill default keyPath when editing a host with an inline private key,
+    // otherwise saving metadata would overwrite and wipe the encrypted inline private key!
+    const initialKeyPath = h.keyPath ?? (h.hasPrivateKey || h.managedKeyId ? '' : '~/.ssh/id_ed25519');
     setForm({
       mode: 'edit',
       alias: h.alias,
@@ -142,11 +167,15 @@ export const HostsPanel: React.FC<Props> = ({
       user: h.user,
       authKind: h.auth,
       managedKeyId: h.managedKeyId ?? '',
-      keyPath: h.keyPath ?? '~/.ssh/id_ed25519',
+      keyPath: initialKeyPath,
       privateKey: '',
       passphrase: '',
+      clearPassphrase: false,
+      hasPrivateKey: h.hasPrivateKey,
+      hasPassphrase: h.hasPassphrase,
       password: '',
       agentPath: h.agentPath ?? '',
+      hostKeyPolicy: h.hostKeyPolicy ?? 'tofu',
       proxyJump: h.proxyJump.join(', '),
       proxyCommand: h.proxyCommand ?? '',
       forwardAgent: h.forwardAgent,
@@ -159,18 +188,33 @@ export const HostsPanel: React.FC<Props> = ({
 
   const handleSave = async () => {
     if (!form) return;
+    const rawPort = form.port.trim();
+    const parsedPort = rawPort === '' ? 22 : Number(rawPort);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      onNotify(t.hosts.invalidPort, 'error');
+      return;
+    }
+
     setSaving(true);
     try {
       const auth: Record<string, unknown> = { kind: form.authKind };
       if (form.authKind === 'key') {
         if (form.managedKeyId) {
           auth.managedKeyId = form.managedKeyId;
-        } else if (form.privateKey.trim()) {
-          auth.privateKey = form.privateKey.trim();
         } else {
-          auth.keyPath = form.keyPath.trim();
+          // Explicitly pass empty string so switching away from a managed key unbinds it
+          auth.managedKeyId = '';
+          if (form.privateKey.trim() !== '') {
+            auth.privateKey = form.privateKey.trim();
+          } else if (form.keyPath.trim() !== '') {
+            auth.keyPath = form.keyPath.trim();
+          }
+          if (form.clearPassphrase) {
+            auth.passphrase = '';
+          } else if (form.passphrase !== '') {
+            auth.passphrase = form.passphrase;
+          }
         }
-        if (form.passphrase !== '') auth.passphrase = form.passphrase;
       } else if (form.authKind === 'password') {
         if (form.password !== '') auth.password = form.password;
       } else {
@@ -180,9 +224,10 @@ export const HostsPanel: React.FC<Props> = ({
       const payload = {
         alias: form.alias.trim(),
         host: form.host.trim(),
-        port: Number(form.port) || 22,
+        port: parsedPort,
         user: form.user.trim(),
         auth,
+        hostKeyPolicy: form.hostKeyPolicy,
         proxyJump: form.proxyJump
           .split(',')
           .map((s) => s.trim())
@@ -322,13 +367,20 @@ export const HostsPanel: React.FC<Props> = ({
     }
     await onRefresh();
     onNotify(`Imported ${res.data.importedHosts} host(s), ${res.data.importedKeys} key(s)`, 'success');
-    setBackupOpen(false);
+    closeBackupModal();
   };
 
   const handleAttachRef = async (h: SshPanelHostSummary) => {
     const ref = `@ssh:${h.alias} (${h.user}@${h.host}:${h.port}${h.environment ? ` [${h.environment}]` : ''})`;
-    const status = await bridge.attachContext(`@ssh:${h.alias}`, ref);
-    onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    const status = await bridge.attachContext(`@ssh:${h.alias}`, ref, {
+      id: `host:${h.alias}`,
+      description: `${h.user}@${h.host}:${h.port}`,
+    });
+    if (status === 'failed') {
+      onNotify(t.common.attachFailed, 'error');
+    } else {
+      onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    }
   };
 
   return (
@@ -412,9 +464,14 @@ export const HostsPanel: React.FC<Props> = ({
                                     : 'badge-danger'
                               }`}
                             >
-                              {h.effectiveGrant ?? 'rw'}
+                              {h.effectiveGrant ?? 'ro'}
                             </span>
                             <span className="badge">{h.auth}</span>
+                            {h.hostKeyPolicy && h.hostKeyPolicy !== 'tofu' && (
+                              <span className={`badge ${h.hostKeyPolicy === 'off' ? 'badge-danger' : 'badge-info'}`}>
+                                hk:{h.hostKeyPolicy}
+                              </span>
+                            )}
                             {h.forwardAgent && (
                               <span className="badge badge-warning" title="Agent Forwarding (-A)">
                                 <Shield size={10} /> -A
@@ -574,12 +631,18 @@ export const HostsPanel: React.FC<Props> = ({
                   </div>
                   {!form.managedKeyId && (
                     <>
+                      {form.mode === 'edit' && form.hasPrivateKey && !form.keyPath && (
+                        <div className="form-field full">
+                          <span className="badge badge-info">{t.hosts.inlineKeySaved}</span>
+                        </div>
+                      )}
                       <div className="form-field full">
                         <label className="form-label">{t.hosts.keyPath}</label>
                         <input
                           className="input mono"
                           value={form.keyPath}
                           onChange={(e) => setForm({ ...form, keyPath: e.target.value })}
+                          placeholder={form.hasPrivateKey ? '' : '~/.ssh/id_ed25519'}
                         />
                       </div>
                       <div className="form-field full">
@@ -597,9 +660,26 @@ export const HostsPanel: React.FC<Props> = ({
                         <input
                           className="input"
                           type="password"
+                          disabled={form.clearPassphrase}
                           value={form.passphrase}
                           onChange={(e) => setForm({ ...form, passphrase: e.target.value })}
                         />
+                        {form.mode === 'edit' && form.hasPassphrase && (
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={form.clearPassphrase}
+                              onChange={(e) =>
+                                setForm({
+                                  ...form,
+                                  clearPassphrase: e.target.checked,
+                                  ...(e.target.checked ? { passphrase: '' } : {}),
+                                })
+                              }
+                            />
+                            <span className="muted">{t.hosts.clearPassphrase}</span>
+                          </label>
+                        )}
                       </div>
                     </>
                   )}
@@ -628,6 +708,19 @@ export const HostsPanel: React.FC<Props> = ({
                   />
                 </div>
               )}
+
+              <div className="form-field full">
+                <label className="form-label">{t.hosts.hostKeyPolicy}</label>
+                <select
+                  className="select"
+                  value={form.hostKeyPolicy}
+                  onChange={(e) => setForm({ ...form, hostKeyPolicy: e.target.value as HostKeyPolicy })}
+                >
+                  <option value="tofu">{t.hosts.hostKeyTofu}</option>
+                  <option value="strict">{t.hosts.hostKeyStrict}</option>
+                  <option value="off">{t.hosts.hostKeyOff}</option>
+                </select>
+              </div>
 
               <div className="form-field full">
                 <label className="form-label">{t.hosts.proxyJump}</label>
@@ -731,6 +824,36 @@ export const HostsPanel: React.FC<Props> = ({
                   <strong>{t.hosts.importedCount}:</strong> {importResult.imported.length} &nbsp;|&nbsp;{' '}
                   <strong>{t.hosts.skippedCount}:</strong> {importResult.skipped.length}
                 </div>
+                {importResult.securityWarnings &&
+                  (importResult.securityWarnings.proxyCommandAliases.length > 0 ||
+                    importResult.securityWarnings.forwardAgentAliases.length > 0) && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'var(--bg-warning)',
+                        color: 'var(--text-warning)',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600, marginBottom: 4 }}>
+                        <AlertTriangle size={13} /> {t.hosts.securityWarningTitle}
+                      </div>
+                      {importResult.securityWarnings.proxyCommandAliases.length > 0 && (
+                        <div>
+                          {t.hosts.proxyCommandWarn}{' '}
+                          <span className="mono">{importResult.securityWarnings.proxyCommandAliases.join(', ')}</span>
+                        </div>
+                      )}
+                      {importResult.securityWarnings.forwardAgentAliases.length > 0 && (
+                        <div>
+                          {t.hosts.forwardAgentWarn}{' '}
+                          <span className="mono">{importResult.securityWarnings.forwardAgentAliases.join(', ')}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 {importResult.skipped.length > 0 && (
                   <pre className="output-pre">
                     {importResult.skipped
@@ -758,7 +881,7 @@ export const HostsPanel: React.FC<Props> = ({
           <div className="modal-card">
             <div className="modal-header">
               <span>{t.hosts.backup}</span>
-              <button className="btn btn-sm btn-icon" onClick={() => setBackupOpen(false)}>
+              <button className="btn btn-sm btn-icon" onClick={closeBackupModal}>
                 <X size={14} />
               </button>
             </div>
@@ -795,7 +918,7 @@ export const HostsPanel: React.FC<Props> = ({
               placeholder='{"format":"agy-sshtool-export-v1",...}'
             />
             <div className="modal-footer">
-              <button className="btn" onClick={() => setBackupOpen(false)}>
+              <button className="btn" onClick={closeBackupModal}>
                 {t.common.close}
               </button>
             </div>

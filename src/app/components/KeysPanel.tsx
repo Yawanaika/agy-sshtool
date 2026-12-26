@@ -37,6 +37,7 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
   const [form, setForm] = useState<KeyFormState | null>(null);
   const [saving, setSaving] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<SshKeySummary | null>(null);
+  const [forceDelete, setForceDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   const handleSave = async () => {
@@ -73,6 +74,7 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
   };
 
   const handleDelete = (k: SshKeySummary) => {
+    setForceDelete(false);
     setPendingDelete(k);
   };
 
@@ -80,12 +82,17 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
     if (!pendingDelete) return;
     setDeleting(true);
     try {
-      const res = await bridge.callTool('app_keys', { op: 'delete', id: pendingDelete.id });
+      const res = await bridge.callTool('app_keys', {
+        op: 'delete',
+        id: pendingDelete.id,
+        force: forceDelete,
+      });
       if (!res.ok) {
         onNotify(res.error ?? 'Delete failed', 'error');
         return;
       }
       setPendingDelete(null);
+      setForceDelete(false);
       await onRefresh();
       onNotify(t.common.delete, 'success');
     } finally {
@@ -256,15 +263,29 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
               {t.common.delete} <strong>{pendingDelete.name}</strong>?
             </p>
             {pendingDelete.usedBy.length > 0 && (
-              <p className="muted" style={{ margin: '6px 0 0' }}>
-                {t.keys.usedBy}: <span className="mono">{pendingDelete.usedBy.join(', ')}</span>
-              </p>
+              <>
+                <p className="muted" style={{ margin: '6px 0 0' }}>
+                  {t.keys.usedBy}: <span className="mono">{pendingDelete.usedBy.join(', ')}</span>
+                </p>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={forceDelete}
+                    onChange={(e) => setForceDelete(e.target.checked)}
+                  />
+                  <span>{t.keys.forceDelete}</span>
+                </label>
+              </>
             )}
             <div className="modal-footer">
               <button className="btn" disabled={deleting} onClick={() => setPendingDelete(null)}>
                 {t.common.cancel}
               </button>
-              <button className="btn btn-danger" disabled={deleting} onClick={() => void confirmDelete()}>
+              <button
+                className="btn btn-danger"
+                disabled={deleting || (pendingDelete.usedBy.length > 0 && !forceDelete)}
+                onClick={() => void confirmDelete()}
+              >
                 {t.common.delete}
               </button>
             </div>

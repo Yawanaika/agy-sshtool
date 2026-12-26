@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   Download,
   File,
   Folder,
   FolderPlus,
+  Link2,
   Paperclip,
   RefreshCw,
   Trash2,
@@ -15,11 +16,14 @@ import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
 import type { RemoteDirEntry, SshPanelHostSummary } from '../types';
 
+const MAX_BROWSER_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
+
 interface Props {
   lang: Lang;
   hosts: SshPanelHostSummary[];
   initialAlias?: string;
   initialPath?: string;
+  targetSeq?: number;
   onNotify: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -41,11 +45,25 @@ function parentPosix(p: string): string {
   return idx <= 0 ? '/' : clean.slice(0, idx);
 }
 
-export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, initialPath, onNotify }) => {
+/** O(N) chunked Uint8Array -> base64 encoder avoiding O(N^2) string concatenation on large files. */
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, initialPath, targetSeq, onNotify }) => {
   const t = useT(lang);
   const [alias, setAlias] = useState(initialAlias || hosts[0]?.alias || '');
   const [remotePath, setRemotePath] = useState(initialPath || '/');
   const [entries, setEntries] = useState<RemoteDirEntry[]>([]);
+  const [totalEntries, setTotalEntries] = useState(0);
+  const [truncated, setTruncated] = useState(false);
+  const [filterText, setFilterText] = useState('');
   const [loading, setLoading] = useState(false);
 
   // Local path upload / download helpers
@@ -57,16 +75,16 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
   const [dialogBusy, setDialogBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    if (initialAlias) setAlias(initialAlias);
-    else if (!alias && hosts[0]) setAlias(hosts[0].alias);
-  }, [initialAlias, hosts]);
-
   const loadDir = async (targetAlias: string, dirPath: string) => {
     if (!targetAlias) return;
     setLoading(true);
     try {
-      const res = await bridge.callTool<{ path: string; entries: RemoteDirEntry[] }>('app_sftp', {
+      const res = await bridge.callTool<{
+        path: string;
+        entries: RemoteDirEntry[];
+        total?: number;
+        truncated?: boolean;
+      }>('app_sftp', {
         op: 'ls',
         alias: targetAlias,
         remote_path: dirPath,
@@ -77,24 +95,59 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
       }
       setRemotePath(res.data.path);
       setEntries(res.data.entries);
+      setTotalEntries(res.data.total ?? res.data.entries.length);
+      setTruncated(res.data.truncated === true);
+      setFilterText('');
     } finally {
       setLoading(false);
     }
   };
 
+  // Sync external navigation (initialAlias / initialPath / host jump from Hosts tab)
   useEffect(() => {
-    if (alias) void loadDir(alias, remotePath);
-  }, [alias]);
+    const nextAlias = initialAlias || alias || hosts[0]?.alias || '';
+    const nextPath = initialPath || '/';
+    if (nextAlias) {
+      setAlias(nextAlias);
+      setRemotePath(nextPath);
+      void loadDir(nextAlias, nextPath);
+    }
+  }, [initialAlias, initialPath, targetSeq]);
+
+  // Fill first host if hosts arrive asynchronously
+  useEffect(() => {
+    if (!alias && hosts[0]) {
+      setAlias(hosts[0].alias);
+      setRemotePath('/');
+      void loadDir(hosts[0].alias, '/');
+    }
+  }, [hosts]);
+
+  const handleSelectHost = (nextAlias: string) => {
+    setAlias(nextAlias);
+    setRemotePath('/');
+    setEntries([]);
+    setTotalEntries(0);
+    setTruncated(false);
+    if (nextAlias) void loadDir(nextAlias, '/');
+  };
+
+  const visibleEntries = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((e) => e.name.toLowerCase().includes(q));
+  }, [entries, filterText]);
 
   const handleBrowserUpload = async (file: File) => {
     if (!alias) return;
+    if (file.size > MAX_BROWSER_UPLOAD_BYTES) {
+      onNotify(t.transfer.fileTooLarge, 'error');
+      return;
+    }
     setBusyTransfer(true);
     try {
       const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = '';
-      for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]!);
-      const b64 = btoa(binary);
+      const b64 = uint8ToBase64(new Uint8Array(buf));
       const dst = joinPosix(remotePath, file.name);
       const res = await bridge.callTool<{ bytes: number }>('app_sftp', {
         op: 'upload_base64',
@@ -160,7 +213,8 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
       a.href = url;
       a.download = name;
       a.click();
-      URL.revokeObjectURL(url);
+      // Delay revoke so WebKit / embedded webviews finish reading the blob before cleanup
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
       onNotify(`Downloaded ${name} (${formatBytes(res.data.bytes)})`, 'success');
     } finally {
       setBusyTransfer(false);
@@ -224,7 +278,8 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
         op: 'remove',
         alias,
         remote_path: full,
-        is_dir: pendingDelete.type === 'dir',
+        // Symlinks are removed via unlink (is_dir: false) even if they point to a directory
+        is_dir: pendingDelete.type === 'dir' && !pendingDelete.isSymlink,
       });
       if (!res.ok) {
         onNotify(res.error ?? 'Remove failed', 'error');
@@ -239,14 +294,19 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
 
   const handleAttachRef = async (name?: string) => {
     const target = name ? joinPosix(remotePath, name) : remotePath;
-    const status = await bridge.attachContext(`@ssh:${alias}:${target}`, `@ssh:${alias}:${target}`);
-    onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    const label = `@ssh:${alias}:${target}`;
+    const status = await bridge.attachContext(label, label, { id: `sftp:${alias}:${target}` });
+    if (status === 'failed') {
+      onNotify(t.common.attachFailed, 'error');
+    } else {
+      onNotify(status === 'attached' ? t.common.attached : t.common.copied, 'success');
+    }
   };
 
   return (
     <div className="panel-scroll">
       <div className="toolbar">
-        <select className="select" style={{ width: 180 }} value={alias} onChange={(e) => setAlias(e.target.value)}>
+        <select className="select" style={{ width: 180 }} value={alias} onChange={(e) => handleSelectHost(e.target.value)}>
           {hosts.length === 0 && <option value="">{t.common.selectHost}</option>}
           {hosts.map((h) => (
             <option key={h.alias} value={h.alias}>
@@ -299,11 +359,11 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
         </button>
       </div>
 
-      {/* Host-local path upload bar */}
+      {/* Host-local path upload bar + directory search filter */}
       <div className="card" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <input
           className="input mono"
-          style={{ flex: 1, minWidth: 200 }}
+          style={{ flex: 1, minWidth: 180 }}
           placeholder={t.transfer.localPath}
           value={localUploadPath}
           onChange={(e) => setLocalUploadPath(e.target.value)}
@@ -323,11 +383,26 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
         >
           <Upload size={13} /> {t.transfer.uploadLocal}
         </button>
+        {entries.length > 0 && (
+          <input
+            className="input"
+            style={{ width: 180 }}
+            placeholder={t.transfer.filterPlaceholder}
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+          />
+        )}
       </div>
+
+      {truncated && (
+        <div className="badge badge-warning" style={{ marginBottom: 8 }}>
+          {t.transfer.truncatedBanner} {entries.length} / {totalEntries}
+        </div>
+      )}
 
       {loading ? (
         <div className="empty-state">{t.common.loading}</div>
-      ) : entries.length === 0 ? (
+      ) : visibleEntries.length === 0 ? (
         <div className="empty-state">{t.transfer.emptyDir}</div>
       ) : (
         <table className="data-table">
@@ -340,7 +415,7 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
             </tr>
           </thead>
           <tbody>
-            {entries.map((entry) => (
+            {visibleEntries.map((entry) => (
               <tr key={entry.name}>
                 <td>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -362,6 +437,11 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
                       </button>
                     ) : (
                       <span className="mono">{entry.name}</span>
+                    )}
+                    {entry.isSymlink && (
+                      <span className="badge" title="Symlink">
+                        <Link2 size={10} />
+                      </span>
                     )}
                   </div>
                 </td>

@@ -7,8 +7,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { Duplex } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { Client, type ConnectConfig } from 'ssh2';
-import type { ExecResult, SshHostEntry } from '../protocol.js';
-import { expandHome, normalizeAgentPath, type HostStore } from '../store/hosts.js';
+import type { ExecResult, SshHostAuth, SshHostEntry } from '../protocol.js';
+import {
+  expandHome,
+  isSafeHostname,
+  isSafeUsername,
+  normalizeAgentPath,
+  normalizeHostKeyPolicy,
+  type HostStore,
+} from '../store/hosts.js';
+import type { KnownHostsStore } from '../store/known-hosts.js';
 import { startProxyCommand, type ProxyTarget } from './proxy-command.js';
 
 export interface EngineOptions {
@@ -19,11 +27,14 @@ export interface EngineOptions {
   defaultExecTimeoutMs?: number;
   defaultMaxWorkers?: number;
   sftpConcurrency?: number;
+  knownHosts?: KnownHostsStore;
 }
+
+export type ResolvedEngineOptions = Required<Omit<EngineOptions, 'knownHosts'>>;
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 
-export const DEFAULTS: Required<EngineOptions> = {
+export const DEFAULTS: ResolvedEngineOptions = {
   idleTimeoutMs: 30 * 60_000,
   connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
   keepaliveIntervalMs: 15_000,
@@ -36,6 +47,7 @@ export const DEFAULTS: Required<EngineOptions> = {
 export interface PoolRecord {
   client: Client;
   hops: Client[];
+  transports: Duplex[];
   idleAt: number;
   pinned: boolean;
   broken: boolean;
@@ -44,7 +56,8 @@ export interface PoolRecord {
 
 export interface PoolEngine {
   readonly store: HostStore;
-  readonly opts: Required<EngineOptions>;
+  readonly knownHosts?: KnownHostsStore;
+  readonly opts: ResolvedEngineOptions;
   readonly pool: Map<string, PoolRecord>;
   readonly acquireQueue: Map<string, Promise<PoolRecord>>;
 }
@@ -60,11 +73,19 @@ export function resolveAgentPath(agentPath?: string): string | undefined {
   return undefined;
 }
 
+export interface BuildConnectContext {
+  store?: HostStore;
+  knownHosts?: KnownHostsStore;
+  onHostVerifyError?: (message: string) => void;
+}
+
 export function buildConnectConfig(
   entry: SshHostEntry,
   sock: ConnectConfig['sock'] | undefined,
-  opts: Required<EngineOptions>,
+  opts: ResolvedEngineOptions,
+  ctx?: BuildConnectContext,
 ): ConnectConfig {
+  const effectiveAuth: SshHostAuth = ctx?.store ? ctx.store.resolveEffectiveAuth(entry) : entry.auth;
   const config: ConnectConfig = {
     host: entry.host,
     port: entry.port,
@@ -76,10 +97,24 @@ export function buildConnectConfig(
   };
   if (sock !== undefined) config.sock = sock;
 
-  if (entry.auth.kind === 'password') {
-    config.password = entry.auth.password;
-  } else if (entry.auth.kind === 'agent') {
-    const agentPath = resolveAgentPath(entry.auth.agentPath);
+  // SSH Host Key verification (TOFU / strict / off) against ~/.ssh/known_hosts + local known-hosts.json
+  const policy = normalizeHostKeyPolicy(entry.hostKeyPolicy);
+  if (ctx?.knownHosts && policy !== 'off') {
+    config.hostVerifier = (key: Buffer | string) => {
+      const keyBuf = Buffer.isBuffer(key) ? key : Buffer.from(key, 'binary');
+      const check = ctx.knownHosts!.verify(entry.host, entry.port, keyBuf, policy);
+      if (!check.ok) {
+        ctx.onHostVerifyError?.(check.error ?? `SSH host key verification failed for ${entry.host}:${entry.port}`);
+        return false;
+      }
+      return true;
+    };
+  }
+
+  if (effectiveAuth.kind === 'password') {
+    config.password = effectiveAuth.password;
+  } else if (effectiveAuth.kind === 'agent') {
+    const agentPath = resolveAgentPath(effectiveAuth.agentPath);
     if (agentPath === undefined) {
       throw new Error(
         "ssh-agent is not available: set SSH_AUTH_SOCK or configure an agent path (use 'pageant' on Windows)",
@@ -87,22 +122,22 @@ export function buildConnectConfig(
     }
     config.agent = agentPath;
   } else {
-    if (entry.auth.privateKey !== undefined && entry.auth.privateKey !== '') {
-      config.privateKey = entry.auth.privateKey;
+    if (effectiveAuth.privateKey !== undefined && effectiveAuth.privateKey !== '') {
+      config.privateKey = effectiveAuth.privateKey;
     } else {
-      const keyPath = entry.auth.keyPath === undefined ? undefined : expandHome(entry.auth.keyPath);
+      const keyPath = effectiveAuth.keyPath === undefined ? undefined : expandHome(effectiveAuth.keyPath);
       if (keyPath === undefined || !existsSync(keyPath)) {
-        throw new Error('private key not found: ' + (entry.auth.keyPath ?? '(unset)'));
+        throw new Error('private key not found: ' + (effectiveAuth.keyPath ?? '(unset)'));
       }
       config.privateKey = readFileSync(keyPath, 'utf8');
     }
-    if (entry.auth.passphrase !== undefined && entry.auth.passphrase !== '') {
-      config.passphrase = entry.auth.passphrase;
+    if (effectiveAuth.passphrase !== undefined && effectiveAuth.passphrase !== '') {
+      config.passphrase = effectiveAuth.passphrase;
     }
   }
 
   if (entry.forwardAgent === true) {
-    const agentPath = typeof config.agent === 'string' ? config.agent : resolveAgentPath(entry.auth.agentPath);
+    const agentPath = typeof config.agent === 'string' ? config.agent : resolveAgentPath(effectiveAuth.agentPath);
     if (agentPath === undefined) {
       throw new Error(
         'agent forwarding is enabled for this host but no ssh-agent endpoint is available: set SSH_AUTH_SOCK or configure an agent path',
@@ -141,6 +176,7 @@ export function isReadyTimeout(error: Error): boolean {
 export function connectClient(
   config: ConnectConfig,
   onKeyboardInteractive?: KeyboardInteractiveHandler,
+  getHostVerifyError?: () => string | undefined,
 ): Promise<Client> {
   return new Promise((resolve, reject) => {
     const client = new Client();
@@ -162,6 +198,11 @@ export function connectClient(
         client.destroy();
       } catch {
         /* already closed */
+      }
+      const hostVerifyErr = getHostVerifyError?.();
+      if (hostVerifyErr) {
+        reject(new Error(hostVerifyErr));
+        return;
       }
       const cause = error instanceof Error ? error : new Error(String(error));
       reject(isReadyTimeout(cause) ? new Error(readyTimeoutMessage(config.readyTimeout, handshakeComplete)) : cause);
@@ -284,7 +325,8 @@ export function parseJumpSpec(spec: string): { host: string; port?: number; user
       portText = rest.slice(colon + 1);
     }
   }
-  if (host === '') return undefined;
+  if (!isSafeHostname(host)) return undefined;
+  if (user !== undefined && user !== '' && !isSafeUsername(user)) return undefined;
   let port: number | undefined;
   if (portText !== undefined) {
     port = Number(portText);
@@ -304,13 +346,19 @@ export function resolveHop(engine: PoolEngine, entry: SshHostEntry, spec: string
   if (parsed === undefined) {
     throw new Error(`proxyJump '${spec}' is neither a configured alias nor a [user@]host[:port] address`);
   }
+  if (entry.auth.kind === 'password') {
+    throw new Error(
+      `proxyJump hop '${spec}' is not configured as a host alias and will not inherit password credentials from '${entry.alias}'. Add '${spec}' as a configured host with its own credentials first.`,
+    );
+  }
   const now = Date.now();
   return {
     alias: spec,
     host: parsed.host,
     port: parsed.port ?? 22,
-    user: parsed.user ?? process.env['USER'] ?? entry.user,
+    user: parsed.user ?? process.env['USER'] ?? process.env['USERNAME'] ?? entry.user,
     auth: entry.auth,
+    hostKeyPolicy: normalizeHostKeyPolicy(entry.hostKeyPolicy),
     proxyJump: [],
     tags: [],
     createdAt: now,
@@ -322,7 +370,7 @@ export async function connectChain(
   engine: PoolEngine,
   entry: SshHostEntry,
   onKeyboardInteractive?: KeyboardInteractiveHandler,
-): Promise<{ client: Client; hops: Client[] }> {
+): Promise<{ client: Client; hops: Client[]; transports: Duplex[] }> {
   const hops: Client[] = [];
   const chain = entry.proxyJump;
   if (chain.length > 0 && entry.proxyCommand !== undefined) {
@@ -346,8 +394,19 @@ export async function connectChain(
       }
       const hopSock = index === 0 && hop.proxyCommand !== undefined ? startTransport(hop) : sock;
       let hopClient: Client;
+      let hopVerifyError: string | undefined;
       try {
-        hopClient = await connectClient(buildConnectConfig(hop, hopSock, engine.opts), onKeyboardInteractive);
+        hopClient = await connectClient(
+          buildConnectConfig(hop, hopSock, engine.opts, {
+            store: engine.store,
+            knownHosts: engine.knownHosts,
+            onHostVerifyError: (msg) => {
+              hopVerifyError = msg;
+            },
+          }),
+          onKeyboardInteractive,
+          () => hopVerifyError,
+        );
       } catch (error) {
         throw new Error(
           `proxyJump hop '${spec}' (${hop.user}@${hop.host}:${hop.port}): ` +
@@ -382,9 +441,20 @@ export async function connectChain(
   }
 
   let target: Client | undefined;
+  let targetVerifyError: string | undefined;
   try {
-    target = await connectClient(buildConnectConfig(entry, sock, engine.opts), onKeyboardInteractive);
-    return { client: target, hops };
+    target = await connectClient(
+      buildConnectConfig(entry, sock, engine.opts, {
+        store: engine.store,
+        knownHosts: engine.knownHosts,
+        onHostVerifyError: (msg) => {
+          targetVerifyError = msg;
+        },
+      }),
+      onKeyboardInteractive,
+      () => targetVerifyError,
+    );
+    return { client: target, hops, transports };
   } catch (error) {
     for (const c of hops) c.end();
     for (const s of transports) {
@@ -453,8 +523,8 @@ async function doAcquire(engine: PoolEngine, alias: string): Promise<PoolRecord>
   const gen = state.generations.get(alias) ?? 0;
   const entry = engine.store.find(alias);
   if (entry === undefined) throw new Error(`alias '${alias}' not found — add it first`);
-  const { client, hops } = await connectChain(engine, entry);
-  const record: PoolRecord = { client, hops, idleAt: Date.now(), pinned: false, broken: false, inFlight: 0 };
+  const { client, hops, transports } = await connectChain(engine, entry);
+  const record: PoolRecord = { client, hops, transports, idleAt: Date.now(), pinned: false, broken: false, inFlight: 0 };
   if (state.disposed || (state.generations.get(alias) ?? 0) !== gen) {
     endRecordChain(record);
     throw new Error(
@@ -471,6 +541,13 @@ async function doAcquire(engine: PoolEngine, alias: string): Promise<PoolRecord>
     for (const hop of record.hops) {
       try {
         hop.end();
+      } catch {
+        /* closed */
+      }
+    }
+    for (const transport of record.transports) {
+      try {
+        transport.destroy();
       } catch {
         /* closed */
       }
@@ -503,6 +580,13 @@ export function endRecordChain(record: PoolRecord): void {
   for (const hop of record.hops) {
     try {
       hop.end();
+    } catch {
+      /* closed */
+    }
+  }
+  for (const transport of record.transports) {
+    try {
+      transport.destroy();
     } catch {
       /* closed */
     }
@@ -550,28 +634,42 @@ function waitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
 export async function withClient<T>(
   engine: PoolEngine,
   alias: string,
-  fn: (client: Client) => Promise<T>,
-  attempts = 3,
+  fn: (client: Client, markStarted: () => void) => Promise<T>,
+  attempts = 2,
   signal?: AbortSignal,
 ): Promise<T> {
   let lastError: unknown;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+  const maxAttempts = Math.max(1, attempts);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (isAborted(signal)) throw new Error('command cancelled by the caller');
     let record = engine.pool.get(alias);
+    let wasReused = true;
     if (record === undefined || record.broken) {
       if (record !== undefined) disposeRecord(engine, alias, record);
       record = await waitWithSignal(acquire(engine, alias), signal);
+      wasReused = false;
     }
     record.idleAt = Date.now();
     record.inFlight += 1;
+    let started = false;
+    const markStarted = (): void => {
+      started = true;
+    };
     try {
-      const result = await fn(record.client);
+      const result = await fn(record.client, markStarted);
       record.idleAt = Date.now();
       return result;
     } catch (error) {
       lastError = error;
       if (isAborted(signal)) throw error;
-      if (!record.broken) throw error;
+      if (record.broken) {
+        disposeRecord(engine, alias, record);
+      }
+      // Only retry once when a stale reused connection failed BEFORE opening the remote channel.
+      // Never auto-retry commands/transfers that are already in-flight (prevents non-idempotent re-runs).
+      if (started || !wasReused || attempt >= maxAttempts) {
+        throw error;
+      }
       disposeRecord(engine, alias, record);
     } finally {
       record.inFlight -= 1;
@@ -604,10 +702,11 @@ export async function execCommand(
     return await withClient(
       engine,
       alias,
-      async (client) => {
+      async (client, markStarted) => {
         return await new Promise<ExecResult>((resolve, reject) => {
           let aborted = signal !== undefined && signal.aborted;
           let settled = false;
+          let timedOut = false;
           const stdout = { text: '', truncated: false, bytes: 0 };
           const stderr = { text: '', truncated: false, bytes: 0 };
           const stdoutDecoder = new StringDecoder('utf8');
@@ -642,6 +741,23 @@ export async function execCommand(
             resolve(cancelledResult());
           };
 
+          const finishTimeout = (): void => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            flushDecoders();
+            resolve({
+              success: false,
+              exitCode: null,
+              timedOut: true,
+              stdout: stdout.text,
+              stderr: stderr.text,
+              durationMs: Date.now() - started,
+              error: `command timed out after ${budget} ms`,
+            });
+          };
+
           const onAbort = (): void => {
             aborted = true;
             kill();
@@ -654,16 +770,29 @@ export async function execCommand(
           }
           if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true });
 
+          // Start timeout BEFORE client.exec so stalled channel-open requests also respect the timeout budget
+          timer = setTimeout(() => {
+            timedOut = true;
+            kill();
+            finishTimeout();
+          }, budget);
+          timer.unref?.();
+
           client.exec(command, (error, stream) => {
             if (error !== undefined) {
+              if (timer !== undefined) clearTimeout(timer);
               signal?.removeEventListener('abort', onAbort);
+              if (settled) return;
               if (aborted) {
                 settleCancelled();
                 return;
               }
+              settled = true;
               reject(error);
               return;
             }
+            // Remote exec channel is now open and running; do not allow auto-rerun on mid-flight disconnect
+            markStarted();
             kill = (): void => {
               try {
                 stream.signal('KILL');
@@ -676,33 +805,11 @@ export async function execCommand(
                 /* gone */
               }
             };
-            if (aborted) {
+            if (settled || aborted || timedOut) {
               kill();
-              settleCancelled();
+              if (!settled && aborted) settleCancelled();
               return;
             }
-            let timedOut = false;
-            const finishTimeout = (): void => {
-              if (settled) return;
-              settled = true;
-              if (timer !== undefined) clearTimeout(timer);
-              signal?.removeEventListener('abort', onAbort);
-              flushDecoders();
-              resolve({
-                success: false,
-                exitCode: null,
-                timedOut,
-                stdout: stdout.text,
-                stderr: stderr.text,
-                durationMs: Date.now() - started,
-                error: timedOut ? `command timed out after ${budget} ms` : undefined,
-              });
-            };
-            timer = setTimeout(() => {
-              timedOut = true;
-              kill();
-              finishTimeout();
-            }, budget);
 
             stream.on('data', (chunk: Buffer) => appendOutput(stdout, chunk, engine.opts.maxOutputBytes, stdoutDecoder));
             stream.stderr.on('data', (chunk: Buffer) =>
@@ -746,7 +853,7 @@ export async function execCommand(
           });
         });
       },
-      undefined,
+      2,
       signal,
     );
   } catch (error) {

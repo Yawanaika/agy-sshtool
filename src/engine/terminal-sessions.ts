@@ -18,6 +18,7 @@ import type { ShellSession } from './pty.js';
 const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024;
 const DEFAULT_IDLE_MS = 15 * 60_000;
 const DEFAULT_EXIT_GRACE_MS = 2 * 60_000;
+const DEFAULT_MAX_SESSIONS = 12;
 
 interface ChunkRecord {
   seq: number;
@@ -56,6 +57,7 @@ export interface McpTerminalDeps {
   maxBufferBytes?: number;
   idleMs?: number;
   exitGraceMs?: number;
+  maxSessions?: number;
 }
 
 function clampDim(value: unknown, min: number, max: number, fallback: number): number {
@@ -69,12 +71,14 @@ export class McpTerminalRegistry {
   private readonly maxBufferBytes: number;
   private readonly idleMs: number;
   private readonly exitGraceMs: number;
+  private readonly maxSessions: number;
 
   constructor(deps: McpTerminalDeps) {
     this.deps = deps;
     this.maxBufferBytes = deps.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
     this.idleMs = deps.idleMs ?? DEFAULT_IDLE_MS;
     this.exitGraceMs = deps.exitGraceMs ?? DEFAULT_EXIT_GRACE_MS;
+    this.maxSessions = Math.max(1, deps.maxSessions ?? DEFAULT_MAX_SESSIONS);
   }
 
   private toInfo(s: HostedMcpTerminal): TerminalSessionInfo {
@@ -95,6 +99,19 @@ export class McpTerminalRegistry {
   }
 
   async open(alias: string, cols = 100, rows = 28): Promise<TerminalSessionInfo> {
+    // Reclaim exited sessions first before enforcing concurrent active session limit
+    if (this.sessions.size >= this.maxSessions) {
+      for (const s of [...this.sessions.values()]) {
+        if (s.state === 'exited') this.endSession(s);
+      }
+    }
+    const activeCount = [...this.sessions.values()].filter((s) => s.state !== 'exited').length;
+    if (activeCount >= this.maxSessions) {
+      throw new Error(
+        `Maximum concurrent PTY terminal sessions (${this.maxSessions}) reached; close an existing terminal tab first`,
+      );
+    }
+
     const now = Date.now();
     const safeCols = clampDim(cols, 20, 400, 100);
     const safeRows = clampDim(rows, 4, 200, 28);
@@ -205,7 +222,6 @@ export class McpTerminalRegistry {
   async poll(sessionId: string, afterSeq: number, waitMs = 450): Promise<TerminalPollResult | null> {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
-    this.touchIdle(session);
 
     const hasNew = session.lastSeq > afterSeq || session.state === 'exited' || session.pendingAuth !== undefined;
     if (!hasNew && waitMs > 0) {
@@ -213,7 +229,12 @@ export class McpTerminalRegistry {
     }
     const latest = this.sessions.get(sessionId);
     if (!latest) return null;
-    return this.buildPollResult(latest, afterSeq);
+    const result = this.buildPollResult(latest, afterSeq);
+    // Only refresh idle timeout when actual remote output arrived; empty polls must not prevent idle reaping
+    if (result.chunks.length > 0) {
+      this.touchIdle(latest);
+    }
+    return result;
   }
 
   close(sessionId: string): boolean {

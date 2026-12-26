@@ -1,4 +1,5 @@
 /** Unified SSH Engine coordinating connection pool, PTY sessions, SFTP, tunnels, and cluster execution. */
+import * as path from 'node:path';
 import type {
   ClusterResult,
   ExecResult,
@@ -9,7 +10,8 @@ import type {
   TunnelInfo,
 } from '../protocol.js';
 import type { HostStore } from '../store/hosts.js';
-import { cluster, type ClusterOptions } from './cluster.js';
+import { KnownHostsStore } from '../store/known-hosts.js';
+import { cluster, findMissingClusterAliases, type ClusterOptions } from './cluster.js';
 import {
   DEFAULTS,
   disposeRecord,
@@ -20,20 +22,44 @@ import {
   type EngineOptions,
   type KeyboardInteractiveHandler,
   type PoolRecord,
+  type ResolvedEngineOptions,
 } from './connection-pool.js';
 import { openShell, type ShellSession } from './pty.js';
-import { download, downloadBuffer, ls, mkdir, removeRemote, upload, uploadBuffer } from './sftp.js';
+import {
+  download,
+  downloadBuffer,
+  ls,
+  lsDetailed,
+  mkdir,
+  removeRemote,
+  upload,
+  uploadBuffer,
+  type LsDetailedResult,
+} from './sftp.js';
 import { McpTerminalRegistry } from './terminal-sessions.js';
 import { listTunnels, startTunnel, stopAllTunnels, stopTunnel, type TunnelRecord } from './tunnel.js';
 
-export type { EngineOptions, KeyboardInteractiveHandler, PoolRecord } from './connection-pool.js';
+export type { EngineOptions, KeyboardInteractiveHandler, PoolRecord, ResolvedEngineOptions } from './connection-pool.js';
 export type { ShellSession } from './pty.js';
 export type { TunnelRecord } from './tunnel.js';
-export { hasClusterSelector, resolveClusterTargets } from './cluster.js';
+export type { LsDetailedResult } from './sftp.js';
+export {
+  assertSafeLocalDownloadPath,
+  assertSafeLocalUploadPath,
+  MAX_INLINE_TRANSFER_BYTES,
+  normalizeAbsoluteRemotePath,
+} from './sftp.js';
+export {
+  findMissingClusterAliases,
+  hasClusterSelector,
+  MAX_CLUSTER_WORKERS,
+  resolveClusterTargets,
+} from './cluster.js';
 
 export class SshEngine {
   readonly store: HostStore;
-  readonly opts: Required<EngineOptions>;
+  readonly knownHosts: KnownHostsStore;
+  readonly opts: ResolvedEngineOptions;
   readonly pool = new Map<string, PoolRecord>();
   readonly acquireQueue = new Map<string, Promise<PoolRecord>>();
   readonly tunnels = new Map<string, TunnelRecord>();
@@ -43,7 +69,9 @@ export class SshEngine {
 
   constructor(store: HostStore, options?: EngineOptions) {
     this.store = store;
-    this.opts = { ...DEFAULTS, ...options };
+    const { knownHosts, ...restOpts } = options ?? {};
+    this.knownHosts = knownHosts ?? new KnownHostsStore(path.dirname(store.storeFilePath));
+    this.opts = { ...DEFAULTS, ...restOpts };
     this.sweepTimer = setInterval(() => sweepPool(this), Math.max(10_000, this.opts.idleTimeoutMs / 4));
     this.sweepTimer.unref?.();
     this.terminals = new McpTerminalRegistry({
@@ -110,6 +138,10 @@ export class SshEngine {
 
   async ls(alias: string, remotePath: string): Promise<RemoteDirEntry[]> {
     return ls(this, alias, remotePath);
+  }
+
+  async lsDetailed(alias: string, remotePath: string, maxEntries = 0): Promise<LsDetailedResult> {
+    return lsDetailed(this, alias, remotePath, maxEntries);
   }
 
   async mkdir(alias: string, remotePath: string): Promise<void> {

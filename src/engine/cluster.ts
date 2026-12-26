@@ -2,6 +2,8 @@
 import type { ClusterResult } from '../protocol.js';
 import { execCommand, type PoolEngine } from './connection-pool.js';
 
+export const MAX_CLUSTER_WORKERS = 32;
+
 export interface ClusterSelector {
   aliases?: string[];
   environment?: string;
@@ -33,6 +35,13 @@ export interface ClusterOptions extends ClusterSelector {
   allowAlias?: (alias: string) => boolean;
 }
 
+export function findMissingClusterAliases(engine: PoolEngine, aliases?: string[]): string[] {
+  const normalized = normalizeStringList(aliases);
+  if (!normalized || normalized.length === 0) return [];
+  const unique = [...new Set(normalized)];
+  return unique.filter((a) => engine.store.find(a) === undefined);
+}
+
 export function resolveClusterTargets(engine: PoolEngine, selector: ClusterSelector): string[] {
   const aliases = normalizeStringList(selector.aliases);
   const environment =
@@ -57,17 +66,27 @@ export function resolveClusterTargets(engine: PoolEngine, selector: ClusterSelec
 }
 
 export async function cluster(engine: PoolEngine, options: ClusterOptions): Promise<ClusterResult[]> {
+  const missing = findMissingClusterAliases(engine, options.aliases);
   const matched = resolveClusterTargets(engine, options);
-  if (matched.length === 0) return [];
-  if (options.maxWorkers !== undefined && (!Number.isInteger(options.maxWorkers) || options.maxWorkers < 1)) {
-    throw new Error('maxWorkers must be a positive integer');
+  if (matched.length === 0) {
+    if (missing.length > 0) {
+      throw new Error(`Unknown host alias(es): ${missing.join(', ')}`);
+    }
+    return [];
   }
-  const workers = Math.min(
-    engine.opts.defaultMaxWorkers,
-    options.maxWorkers ?? engine.opts.defaultMaxWorkers,
-    matched.length,
-  );
-  const results: ClusterResult[] = [];
+  if (
+    options.maxWorkers !== undefined &&
+    (!Number.isInteger(options.maxWorkers) || options.maxWorkers < 1 || options.maxWorkers > MAX_CLUSTER_WORKERS)
+  ) {
+    throw new Error(`maxWorkers must be an integer between 1 and ${MAX_CLUSTER_WORKERS}`);
+  }
+  const requestedWorkers = options.maxWorkers ?? engine.opts.defaultMaxWorkers;
+  const workers = Math.min(MAX_CLUSTER_WORKERS, Math.max(1, requestedWorkers), matched.length);
+  const results: ClusterResult[] = missing.map((alias) => ({
+    alias,
+    ok: false,
+    error: `Host alias '${alias}' not found`,
+  }));
   const queue = [...matched];
 
   const run = async (): Promise<void> => {

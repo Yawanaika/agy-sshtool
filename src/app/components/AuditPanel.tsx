@@ -6,16 +6,21 @@ import type { AuditEntry } from '../types';
 
 interface Props {
   lang: Lang;
+  initialAlias?: string;
   isVisible: boolean;
 }
 
-export const AuditPanel: React.FC<Props> = ({ lang, isVisible }) => {
+export const AuditPanel: React.FC<Props> = ({ lang, initialAlias, isVisible }) => {
   const t = useT(lang);
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [outcome, setOutcome] = useState('');
   const [dangerLevel, setDangerLevel] = useState('');
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialAlias ?? '');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (initialAlias) setQuery(initialAlias);
+  }, [initialAlias]);
 
   const load = async () => {
     setLoading(true);
@@ -35,7 +40,7 @@ export const AuditPanel: React.FC<Props> = ({ lang, isVisible }) => {
 
   useEffect(() => {
     if (isVisible) void load();
-  }, [isVisible, outcome, dangerLevel]);
+  }, [isVisible, outcome, dangerLevel, initialAlias]);
 
   return (
     <div className="panel-scroll">
@@ -92,15 +97,19 @@ export const AuditPanel: React.FC<Props> = ({ lang, isVisible }) => {
           <tbody>
             {entries.map((e) => (
               <tr key={e.id}>
-                <td className="muted" style={{ whiteSpace: 'nowrap' }}>
-                  {new Date(e.ts).toLocaleTimeString()}
+                <td className="muted" style={{ whiteSpace: 'nowrap' }} title={new Date(e.ts).toISOString()}>
+                  {new Date(e.ts).toLocaleString()}
                 </td>
                 <td>
                   <span className="badge">{e.actor}</span>
                 </td>
                 <td className="mono">{e.action}</td>
                 <td className="mono">{e.alias ?? '-'}</td>
-                <td className="mono" style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <td
+                  className="mono"
+                  title={e.command ?? ''}
+                  style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
                   {e.command ?? '-'}
                 </td>
                 <td>
@@ -129,7 +138,13 @@ export const AuditPanel: React.FC<Props> = ({ lang, isVisible }) => {
                     {e.dangerLevel}
                   </span>
                 </td>
-                <td className="muted">{e.detail ?? '-'}</td>
+                <td
+                  className="muted"
+                  title={e.detail ?? ''}
+                  style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
+                  {e.detail ?? '-'}
+                </td>
               </tr>
             ))}
           </tbody>

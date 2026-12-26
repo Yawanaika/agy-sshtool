@@ -1,6 +1,7 @@
 /** Shared wire types for AGY SSH Tool server, engine, store, and MCP App. */
 
 export type SshAuthKind = 'key' | 'password' | 'agent';
+export type HostKeyPolicy = 'tofu' | 'strict' | 'off';
 
 export interface SshHostAuth {
   kind: SshAuthKind;
@@ -31,6 +32,8 @@ export interface SshHostEntry {
   location?: string;
   /** Opt-in agent forwarding (ssh -A); off by default. */
   forwardAgent?: boolean;
+  /** SSH host-key verification policy (default: 'tofu'). */
+  hostKeyPolicy?: HostKeyPolicy;
   createdAt: number;
   updatedAt: number;
 }
@@ -46,6 +49,7 @@ export interface SshHostSummary {
   proxyJump: string[];
   proxyCommandConfigured: boolean;
   forwardAgent: boolean;
+  hostKeyPolicy: HostKeyPolicy;
   description?: string;
   environment?: string;
   tags: string[];
@@ -102,12 +106,22 @@ export interface SshKeyPayload {
   note?: string;
 }
 
+export interface HostAuthPayload {
+  kind?: SshAuthKind;
+  keyPath?: string;
+  passphrase?: string | null;
+  password?: string;
+  privateKey?: string | null;
+  managedKeyId?: string | null;
+  agentPath?: string;
+}
+
 export interface HostPayload {
   alias?: string;
   host: string;
   port?: number;
   user: string;
-  auth?: Partial<SshHostAuth> & { kind?: SshAuthKind };
+  auth?: HostAuthPayload;
   proxyJump?: string[];
   proxyCommand?: string | null;
   description?: string;
@@ -115,6 +129,7 @@ export interface HostPayload {
   tags?: string[];
   location?: string;
   forwardAgent?: boolean;
+  hostKeyPolicy?: HostKeyPolicy;
 }
 
 export interface ImportSkipBlock {
@@ -123,10 +138,27 @@ export interface ImportSkipBlock {
   detail?: string;
 }
 
+export interface ImportSecurityWarnings {
+  proxyCommandAliases: string[];
+  forwardAgentAliases: string[];
+}
+
 export interface ImportConfigResult {
   imported: SshPanelHostSummary[];
   skipped: ImportSkipBlock[];
   configPath: string;
+  securityWarnings?: ImportSecurityWarnings;
+}
+
+export interface KnownHostRecord {
+  hostPort: string;
+  host: string;
+  port: number;
+  keyType: string;
+  fingerprint: string;
+  addedAt: number;
+  updatedAt: number;
+  source: 'tofu' | 'manual';
 }
 
 export interface ExecResult {
@@ -177,6 +209,7 @@ export interface RemoteDirEntry {
   size: number;
   mtimeMs: number;
   mode?: number;
+  isSymlink?: boolean;
 }
 
 export interface TestResult {
@@ -189,7 +222,7 @@ export type GrantLevel = 'rw' | 'ro' | 'none';
 export type GrantRuleValue = 'rw' | 'ro' | 'deny';
 
 export interface GrantsConfig {
-  /** Default access level when no explicit project or host override matches (default: 'rw'). */
+  /** Default access level when no explicit project or host override matches (default: 'ro'; prod hosts default to 'none'). */
   globalDefault: GrantLevel;
   /** Per-project or global '*' overrides: map of projectKey -> (alias | '*') -> 'rw' | 'ro' | 'deny'. */
   projects: Record<string, Record<string, GrantRuleValue>>;

@@ -1,15 +1,178 @@
 /**
  * SFTP operations over the pooled SSH connection:
- * - ls, mkdir, remove (file/empty dir)
- * - upload (local file or recursive directory -> remote absolute path)
- * - download (remote file -> local path, optional maxBytes)
- * - uploadBuffer / downloadBuffer (for direct MCP App browser file transfers over MCP)
+ * - ls / lsDetailed (resolves symlink targets via stat + entry cap metadata)
+ * - mkdir, remove (posix.normalize protected against `/tmp/..` root traversal)
+ * - upload / download (strict absolute remote path validation + Agent local sensitive path boundaries)
+ * - uploadBuffer / downloadBuffer (strict 5 MiB cap for MCP App inline transfers)
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, posix, relative, resolve as resolvePath } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, posix, relative, resolve as resolvePath } from 'node:path';
 import type { Client, SFTPWrapper } from 'ssh2';
 import type { RemoteDirEntry, TransferProgress } from '../protocol.js';
+import { expandHome } from '../store/hosts.js';
 import { withClient, type PoolEngine } from './connection-pool.js';
+
+export const MAX_INLINE_TRANSFER_BYTES = 5 * 1024 * 1024; // 5 MiB
+
+const CRITICAL_REMOTE_ROOTS = new Set([
+  '/',
+  '/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/boot',
+  '/dev',
+  '/proc',
+  '/sys',
+  '/root',
+]);
+
+const SENSITIVE_FILENAMES = new Set([
+  '.master.key',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+  'authorized_keys',
+]);
+
+export function normalizeAbsoluteRemotePath(remotePath: string): string {
+  if (typeof remotePath !== 'string' || remotePath.trim() === '') {
+    throw new Error('remotePath is required');
+  }
+  if (remotePath.includes('\0')) {
+    throw new Error('remotePath must not contain NUL bytes');
+  }
+  const trimmed = remotePath.trim();
+  if (!trimmed.startsWith('/')) {
+    throw new Error(`remotePath must be an absolute path (got '${remotePath}')`);
+  }
+  const normalized = posix.normalize(trimmed);
+  if (!normalized.startsWith('/')) {
+    throw new Error(`Invalid normalized remotePath '${normalized}'`);
+  }
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : '/';
+}
+
+function resolveWithExistingRealpath(rawPath: string): string {
+  const expanded = expandHome(rawPath.trim());
+  const abs = resolvePath(expanded);
+  // Walk up until an existing ancestor is found, resolve symlinks on that ancestor, then re-append tail
+  const tail: string[] = [];
+  let cur = abs;
+  while (true) {
+    if (existsSync(cur)) {
+      try {
+        const real = realpathSync(cur);
+        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+      } catch {
+        return abs;
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.push(basename(cur));
+    cur = parent;
+  }
+}
+
+function canonicalLocalForCompare(p: string): string {
+  let norm = p.replace(/\\/g, '/');
+  while (norm.length > 1 && norm.endsWith('/') && !/^[a-zA-Z]:\/$/.test(norm)) {
+    norm = norm.slice(0, -1);
+  }
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    norm = norm.toLowerCase();
+  }
+  return norm;
+}
+
+function isLocalPathInside(candidate: string, blockedRoot: string): boolean {
+  const cand = canonicalLocalForCompare(resolveWithExistingRealpath(candidate));
+  const root = canonicalLocalForCompare(resolveWithExistingRealpath(blockedRoot));
+  if (cand === root) return true;
+  const prefix = root.endsWith('/') ? root : `${root}/`;
+  return cand.startsWith(prefix);
+}
+
+/**
+ * Guard against an AI agent exfiltrating sensitive local credentials/configs via SFTP upload.
+ */
+export function assertSafeLocalUploadPath(localPath: string, dataDir?: string): string {
+  if (!localPath || localPath.trim() === '' || localPath.includes('\0')) {
+    throw new Error('Invalid localPath');
+  }
+  const resolved = resolveWithExistingRealpath(localPath);
+  const home = homedir();
+  const blockedRoots: string[] = [
+    join(home, '.ssh'),
+    join(home, '.aws'),
+    join(home, '.gnupg'),
+    join(home, '.npmrc'),
+    join(home, '.netrc'),
+    join(home, '.pypirc'),
+    join(home, '.kube'),
+    join(home, '.docker', 'config.json'),
+    join(home, '.config', 'gh'),
+    join(home, '.gemini', 'config'),
+    join(home, '.gemini', 'antigravity', 'plugin_data'),
+  ];
+  if (dataDir) blockedRoots.push(dataDir);
+
+  for (const blocked of blockedRoots) {
+    if (isLocalPathInside(resolved, blocked)) {
+      throw new Error(`Refusing agent SFTP upload from sensitive local path: '${localPath}'`);
+    }
+  }
+  const base = basename(resolved).toLowerCase();
+  if (SENSITIVE_FILENAMES.has(base)) {
+    throw new Error(`Refusing agent SFTP upload of sensitive credential file: '${base}'`);
+  }
+  return resolved;
+}
+
+/**
+ * Guard against an AI agent overwriting sensitive local shell configs, SSH keys, or system files via SFTP download.
+ */
+export function assertSafeLocalDownloadPath(localPath: string, dataDir?: string): string {
+  if (!localPath || localPath.trim() === '' || localPath.includes('\0')) {
+    throw new Error('Invalid localPath');
+  }
+  const resolved = resolveWithExistingRealpath(localPath);
+  const home = homedir();
+  const blockedTargets: string[] = [
+    join(home, '.ssh'),
+    join(home, '.gnupg'),
+    join(home, '.aws'),
+    join(home, '.npmrc'),
+    join(home, '.netrc'),
+    join(home, '.zshrc'),
+    join(home, '.zprofile'),
+    join(home, '.zshenv'),
+    join(home, '.bashrc'),
+    join(home, '.bash_profile'),
+    join(home, '.profile'),
+    join(home, '.gitconfig'),
+    join(home, '.gemini', 'config'),
+    join(home, '.gemini', 'antigravity', 'plugin_data'),
+  ];
+  if (dataDir) blockedTargets.push(dataDir);
+  if (process.platform === 'win32') {
+    blockedTargets.push('C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)');
+  } else {
+    blockedTargets.push('/etc', '/usr', '/bin', '/sbin', '/boot', '/System', '/Library');
+  }
+
+  for (const blocked of blockedTargets) {
+    if (isLocalPathInside(resolved, blocked)) {
+      throw new Error(`Refusing agent SFTP download into sensitive local path: '${localPath}'`);
+    }
+  }
+  return resolved;
+}
 
 export function walkLocalDir(root: string): string[] {
   const files: string[] = [];
@@ -26,10 +189,15 @@ export function walkLocalDir(root: string): string[] {
   return files;
 }
 
-async function withSftp<T>(client: Client, run: (sftp: SFTPWrapper) => Promise<T>): Promise<T> {
+async function withSftp<T>(
+  client: Client,
+  markStarted: () => void,
+  run: (sftp: SFTPWrapper) => Promise<T>,
+): Promise<T> {
   const sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
     client.sftp((error, channel) => (error !== undefined ? reject(error) : resolve(channel)));
   });
+  markStarted();
   let ended = false;
   const endOnce = (): void => {
     if (ended) return;
@@ -49,7 +217,7 @@ async function withSftp<T>(client: Client, run: (sftp: SFTPWrapper) => Promise<T
 }
 
 function normalizeRemoteDir(remote: string): string {
-  const cleaned = remote.replace(/\/+$/, '');
+  const cleaned = posix.normalize(remote).replace(/\/+$/, '');
   return cleaned === '' ? '/' : cleaned;
 }
 
@@ -156,31 +324,29 @@ export async function upload(
   recursive: boolean,
   onProgress?: (progress: TransferProgress) => void,
 ): Promise<{ bytes: number; files: number }> {
-  if (!remotePath.startsWith('/')) {
-    throw new Error(`remotePath must be an absolute path (got '${remotePath}')`);
-  }
-  const local = resolvePath(localPath);
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  const local = resolvePath(expandHome(localPath));
   if (!existsSync(local)) throw new Error(`local path not found: '${localPath}'`);
 
-  return withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
+  return withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
       const stat = statSync(local);
       const ensuredDirs = new Set<string>();
       let files: string[];
       if (stat.isDirectory()) {
         if (!recursive) throw new Error(`'${localPath}' is a directory — enable recursive upload`);
         files = walkLocalDir(local);
-        await ensureRemoteDir(sftp, remotePath, ensuredDirs);
+        await ensureRemoteDir(sftp, normalizedRemote, ensuredDirs);
       } else {
         files = [''];
-        await ensureRemoteDir(sftp, posix.dirname(remotePath), ensuredDirs);
+        await ensureRemoteDir(sftp, posix.dirname(normalizedRemote), ensuredDirs);
       }
       let bytes = 0;
-      const baseRemote = remotePath.replace(/\/$/, '');
+      const baseRemote = normalizedRemote.replace(/\/$/, '');
       for (const rel of files) {
         const src = rel === '' ? local : join(local, rel);
         const remoteRel = rel.split(/[\\/]/).join('/');
-        const dst = rel === '' ? remotePath : `${baseRemote}/${remoteRel}`;
+        const dst = rel === '' ? normalizedRemote : `${baseRemote}/${remoteRel}`;
         if (rel !== '') await ensureRemoteDir(sftp, posix.dirname(dst), ensuredDirs);
         await fastTransfer(sftp, 'put', src, dst, engine.opts.sftpConcurrency, onProgress);
         bytes += statSync(src).size;
@@ -198,20 +364,21 @@ export async function download(
   onProgress?: (progress: TransferProgress) => void,
   maxBytes?: number,
 ): Promise<{ bytes: number }> {
-  return withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  return withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
       const stat = await new Promise<{ isDirectory: () => boolean; size?: number }>((resolve, reject) => {
-        sftp.stat(remotePath, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
+        sftp.stat(normalizedRemote, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
       });
       if (stat.isDirectory()) {
-        throw new Error(`'${remotePath}' is a directory — download individual files instead`);
+        throw new Error(`'${normalizedRemote}' is a directory — download individual files instead`);
       }
       if (maxBytes !== undefined && typeof stat.size === 'number' && stat.size > maxBytes) {
         throw new Error(`remote file exceeds maximum download size (${stat.size} > ${maxBytes} bytes)`);
       }
-      const local = resolvePath(localPath);
+      const local = resolvePath(expandHome(localPath));
       if (!existsSync(dirname(local))) mkdirSync(dirname(local), { recursive: true });
-      await fastTransfer(sftp, 'get', remotePath, local, engine.opts.sftpConcurrency, onProgress);
+      await fastTransfer(sftp, 'get', normalizedRemote, local, engine.opts.sftpConcurrency, onProgress);
       const bytes = statSync(local).size;
       return { bytes };
     }),
@@ -223,15 +390,19 @@ export async function uploadBuffer(
   alias: string,
   remotePath: string,
   content: Buffer,
+  maxBytes = MAX_INLINE_TRANSFER_BYTES,
 ): Promise<{ bytes: number }> {
-  if (!remotePath.startsWith('/')) {
-    throw new Error(`remotePath must be an absolute path (got '${remotePath}')`);
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  if (content.length > maxBytes) {
+    throw new Error(
+      `Inline upload exceeds ${(maxBytes / 1024 / 1024).toFixed(1)} MiB limit (${content.length} > ${maxBytes} bytes); use local path upload instead`,
+    );
   }
-  return withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
-      await ensureRemoteDir(sftp, posix.dirname(remotePath));
+  return withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
+      await ensureRemoteDir(sftp, posix.dirname(normalizedRemote));
       await new Promise<void>((resolve, reject) => {
-        const ws = sftp.createWriteStream(remotePath);
+        const ws = sftp.createWriteStream(normalizedRemote);
         ws.on('error', reject);
         ws.on('close', () => resolve());
         ws.end(content);
@@ -245,15 +416,16 @@ export async function downloadBuffer(
   engine: PoolEngine,
   alias: string,
   remotePath: string,
-  maxBytes = 5 * 1024 * 1024,
+  maxBytes = MAX_INLINE_TRANSFER_BYTES,
 ): Promise<{ data: Buffer; bytes: number }> {
-  return withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  return withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
       const stat = await new Promise<{ isDirectory: () => boolean; size?: number }>((resolve, reject) => {
-        sftp.stat(remotePath, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
+        sftp.stat(normalizedRemote, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
       });
       if (stat.isDirectory()) {
-        throw new Error(`'${remotePath}' is a directory — download individual files instead`);
+        throw new Error(`'${normalizedRemote}' is a directory — download individual files instead`);
       }
       if (typeof stat.size === 'number' && stat.size > maxBytes) {
         throw new Error(
@@ -263,7 +435,7 @@ export async function downloadBuffer(
       const chunks: Buffer[] = [];
       let total = 0;
       await new Promise<void>((resolve, reject) => {
-        const rs = sftp.createReadStream(remotePath);
+        const rs = sftp.createReadStream(normalizedRemote);
         rs.on('data', (chunk: Buffer) => {
           total += chunk.length;
           if (total > maxBytes) {
@@ -281,57 +453,123 @@ export async function downloadBuffer(
   );
 }
 
-export async function ls(engine: PoolEngine, alias: string, remotePath: string): Promise<RemoteDirEntry[]> {
-  return withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
-      return await new Promise<RemoteDirEntry[]>((resolve, reject) => {
-        sftp.readdir(remotePath, (error, list) => {
-          if (error !== undefined) {
-            reject(error);
-            return;
-          }
-          const entries: RemoteDirEntry[] = list
-            .map((item) => ({
-              name: item.filename,
-              type: (item.attrs.isDirectory() ? 'dir' : item.attrs.isFile() ? 'file' : 'other') as RemoteDirEntry['type'],
-              size: item.attrs.size,
-              mtimeMs: item.attrs.mtime * 1000,
-              mode: item.attrs.mode,
-            }))
-            .sort((a, b) => {
-              if (a.type === 'dir' && b.type !== 'dir') return -1;
-              if (a.type !== 'dir' && b.type === 'dir') return 1;
-              return a.name.localeCompare(b.name);
-            });
-          resolve(entries);
-        });
+export interface LsDetailedResult {
+  path: string;
+  entries: RemoteDirEntry[];
+  total: number;
+  truncated: boolean;
+}
+
+export async function lsDetailed(
+  engine: PoolEngine,
+  alias: string,
+  remotePath: string,
+  maxEntries = 0,
+): Promise<LsDetailedResult> {
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  return withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
+      const rawList = await new Promise<Array<{ filename: string; attrs: { isDirectory(): boolean; isFile(): boolean; isSymbolicLink?: () => boolean; size: number; mtime: number; mode: number } }>>(
+        (resolve, reject) => {
+          sftp.readdir(normalizedRemote, (error, list) => {
+            if (error !== undefined) reject(error);
+            else resolve(list);
+          });
+        },
+      );
+
+      const entries: RemoteDirEntry[] = rawList.map((item) => {
+        const isSymlink =
+          typeof item.attrs.isSymbolicLink === 'function'
+            ? item.attrs.isSymbolicLink()
+            : (item.attrs.mode & 0o170000) === 0o120000;
+        const type: RemoteDirEntry['type'] = item.attrs.isDirectory()
+          ? 'dir'
+          : item.attrs.isFile()
+            ? 'file'
+            : 'other';
+        return {
+          name: item.filename,
+          type,
+          size: item.attrs.size,
+          mtimeMs: item.attrs.mtime * 1000,
+          mode: item.attrs.mode,
+          ...(isSymlink ? { isSymlink: true } : {}),
+        };
       });
+
+      // Resolve symlink targets via sftp.stat (bounded concurrency, capped at 200 symlinks per dir)
+      const symlinks = entries.filter((e) => e.isSymlink === true).slice(0, 200);
+      if (symlinks.length > 0) {
+        const queue = [...symlinks];
+        const workers = Math.min(16, queue.length);
+        await Promise.all(
+          Array.from({ length: workers }, async () => {
+            while (queue.length > 0) {
+              const entry = queue.shift()!;
+              const full = posix.join(normalizedRemote, entry.name);
+              const targetStats = await new Promise<{ isDirectory(): boolean; isFile(): boolean; size: number } | null>(
+                (resolve) => {
+                  sftp.stat(full, (err, stats) => (err !== undefined || !stats ? resolve(null) : resolve(stats)));
+                },
+              );
+              if (targetStats) {
+                if (targetStats.isDirectory()) {
+                  entry.type = 'dir';
+                } else if (targetStats.isFile()) {
+                  entry.type = 'file';
+                  entry.size = targetStats.size;
+                }
+              }
+            }
+          }),
+        );
+      }
+
+      entries.sort((a, b) => {
+        if (a.type === 'dir' && b.type !== 'dir') return -1;
+        if (a.type !== 'dir' && b.type === 'dir') return 1;
+        return a.name.localeCompare(b.name);
+      });
+
+      const total = entries.length;
+      const truncated = maxEntries > 0 && total > maxEntries;
+      return {
+        path: normalizedRemote,
+        entries: truncated ? entries.slice(0, maxEntries) : entries,
+        total,
+        truncated,
+      };
     }),
   );
 }
 
+export async function ls(engine: PoolEngine, alias: string, remotePath: string): Promise<RemoteDirEntry[]> {
+  const res = await lsDetailed(engine, alias, remotePath, 0);
+  return res.entries;
+}
+
 export async function mkdir(engine: PoolEngine, alias: string, remotePath: string): Promise<void> {
-  if (!remotePath.startsWith('/')) {
-    throw new Error(`remotePath must be an absolute path (got '${remotePath}')`);
-  }
-  await withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
-      await ensureRemoteDir(sftp, remotePath);
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  await withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
+      await ensureRemoteDir(sftp, normalizedRemote);
     }),
   );
 }
 
 export async function removeRemote(engine: PoolEngine, alias: string, remotePath: string, isDir: boolean): Promise<void> {
-  if (!remotePath.startsWith('/') || remotePath === '/') {
-    throw new Error(`Refusing to remove invalid path '${remotePath}'`);
+  const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+  if (CRITICAL_REMOTE_ROOTS.has(normalizedRemote)) {
+    throw new Error(`Refusing to remove protected system root path '${normalizedRemote}'`);
   }
-  await withClient(engine, alias, (client) =>
-    withSftp(client, async (sftp) => {
+  await withClient(engine, alias, (client, markStarted) =>
+    withSftp(client, markStarted, async (sftp) => {
       await new Promise<void>((resolve, reject) => {
         if (isDir) {
-          sftp.rmdir(remotePath, (err) => (err !== undefined ? reject(err) : resolve()));
+          sftp.rmdir(normalizedRemote, (err) => (err !== undefined ? reject(err) : resolve()));
         } else {
-          sftp.unlink(remotePath, (err) => (err !== undefined ? reject(err) : resolve()));
+          sftp.unlink(normalizedRemote, (err) => (err !== undefined ? reject(err) : resolve()));
         }
       });
     }),
