@@ -4,8 +4,9 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import ssh2 from 'ssh2';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { resolveModelProjectPath } from 'agy-plugin-kit/mcp';
+import { normalizeProjectKey, resolveModelProjectPath } from 'agy-plugin-kit/mcp';
 import { buildConnectConfig, DEFAULTS, resolveHop, withClient } from '../src/engine/connection-pool.js';
 import { expandProxyTokens } from '../src/engine/proxy-command.js';
 import type { ShellSession } from '../src/engine/pty.js';
@@ -173,7 +174,7 @@ describe('agy-sshtool v1.1.0 security hardening, engine & contract suite', () =>
 
     // Subpath convergence via resolveModelProjectPath prevents bypassing root rules
     const converged = resolveModelProjectPath('/workspace/sub/deep/nested', ['/workspace/sub']);
-    expect(converged).toBe('/workspace/sub');
+    expect(converged).toBe(normalizeProjectKey('/workspace/sub'));
     expect(service.effectiveGrant(converged, 'dev-1')).toBe('none');
 
     // Legacy user grants.json with globalDefault: 'rw' is preserved verbatim on load
@@ -857,11 +858,14 @@ describe('agy-sshtool v1.1.0 security hardening, engine & contract suite', () =>
     const { server, service } = createSshToolServer(dir);
     cleanups.push(() => service.dispose());
 
+    const hotpathDir = path.resolve('/workspace/hotpath');
+    const hotpathUri = pathToFileURL(hotpathDir).href;
+
     let listRootsCalls = 0;
     (server as unknown as { getClientCapabilities: () => unknown }).getClientCapabilities = () => ({ roots: {} });
     (server as unknown as { listRoots: () => Promise<{ roots: Array<{ uri: string }> }> }).listRoots = async () => {
       listRootsCalls += 1;
-      return { roots: [{ uri: 'file:///workspace/hotpath' }] };
+      return { roots: [{ uri: hotpathUri }] };
     };
 
     const handlers = (server as unknown as { _requestHandlers: Map<string, (req: unknown) => Promise<unknown>> })._requestHandlers;
