@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Windows Test Compatibility**: Normalized workspace drive-letter expectations and switched mock MCP root URIs to `pathToFileURL` in `tests/security-hardening.spec.ts`.
-- **CI**: Switched macOS matrix runner to `macos-14` for faster queue turnaround and verified all platforms green.
+- **CI**: Switched macOS matrix runner to `macos-15` and verified cross-platform matrix.
 
 ## [1.1.0] - 2026-12-26
 

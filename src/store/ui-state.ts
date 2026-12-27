@@ -1,7 +1,7 @@
-/** Persistent MCP App UI state & runtime settings (`ui-state.json`, mode 0600). */
+/** Persistent MCP App UI state & runtime settings (`ui-state.json`, mode 0600), backed by agy-plugin-kit/state. */
 import * as path from 'node:path';
+import { JsonStateStore } from 'agy-plugin-kit/state';
 import type { UiState } from '../protocol.js';
-import { readJson, writeJsonAtomic } from './io.js';
 
 const DEFAULT_UI_STATE: UiState = {
   lang: 'zh',
@@ -12,54 +12,55 @@ const DEFAULT_UI_STATE: UiState = {
   recentCommands: [],
 };
 
+function clampTimeout(ms: unknown): number | undefined {
+  return typeof ms === 'number' && ms >= 1000 && ms <= 600_000 ? Math.trunc(ms) : undefined;
+}
+
 export class UiStateStore {
-  private readonly filePath: string;
+  private readonly inner: JsonStateStore<UiState>;
 
   constructor(dataDir: string) {
-    this.filePath = path.join(dataDir, 'ui-state.json');
+    this.inner = new JsonStateStore<UiState>(path.join(dataDir, 'ui-state.json'), {
+      defaults: () => ({ ...DEFAULT_UI_STATE, recentCommands: [] }),
+      sanitize: (raw) => ({
+        lang: raw.lang === 'en' ? 'en' : 'zh',
+        activeTab: raw.activeTab ?? 'hosts',
+        activeProject: typeof raw.activeProject === 'string' && raw.activeProject.trim() !== '' ? raw.activeProject : '*',
+        connectTimeoutMs: clampTimeout(raw.connectTimeoutMs) ?? 30_000,
+        terminalFontFamily: typeof raw.terminalFontFamily === 'string' ? raw.terminalFontFamily : '',
+        recentCommands: Array.isArray(raw.recentCommands)
+          ? raw.recentCommands.filter((c): c is string => typeof c === 'string').slice(0, 30)
+          : [],
+      }),
+      merge: (cur, update) => {
+        const timeout = clampTimeout(update.connectTimeoutMs);
+        return {
+          ...cur,
+          ...(update.lang === 'en' || update.lang === 'zh' ? { lang: update.lang } : {}),
+          ...(update.activeTab ? { activeTab: update.activeTab } : {}),
+          ...(typeof update.activeProject === 'string' ? { activeProject: update.activeProject || '*' } : {}),
+          ...(timeout !== undefined ? { connectTimeoutMs: timeout } : {}),
+          ...(typeof update.terminalFontFamily === 'string' ? { terminalFontFamily: update.terminalFontFamily } : {}),
+          ...(Array.isArray(update.recentCommands) ? { recentCommands: update.recentCommands.slice(0, 30) } : {}),
+        };
+      },
+    });
   }
 
   get(): UiState {
-    const raw = readJson<Partial<UiState>>(this.filePath, DEFAULT_UI_STATE);
-    return {
-      lang: raw.lang === 'en' ? 'en' : 'zh',
-      activeTab: raw.activeTab ?? 'hosts',
-      activeProject: typeof raw.activeProject === 'string' && raw.activeProject.trim() !== '' ? raw.activeProject : '*',
-      connectTimeoutMs:
-        typeof raw.connectTimeoutMs === 'number' && raw.connectTimeoutMs >= 1000 && raw.connectTimeoutMs <= 600_000
-          ? Math.trunc(raw.connectTimeoutMs)
-          : 30_000,
-      terminalFontFamily: typeof raw.terminalFontFamily === 'string' ? raw.terminalFontFamily : '',
-      recentCommands: Array.isArray(raw.recentCommands)
-        ? raw.recentCommands.filter((c): c is string => typeof c === 'string').slice(0, 30)
-        : [],
-    };
+    return this.inner.get();
   }
 
   patch(update: Partial<UiState>): UiState {
-    const cur = this.get();
-    const next: UiState = {
-      ...cur,
-      ...(update.lang === 'en' || update.lang === 'zh' ? { lang: update.lang } : {}),
-      ...(update.activeTab ? { activeTab: update.activeTab } : {}),
-      ...(typeof update.activeProject === 'string' ? { activeProject: update.activeProject || '*' } : {}),
-      ...(typeof update.connectTimeoutMs === 'number' &&
-      update.connectTimeoutMs >= 1000 &&
-      update.connectTimeoutMs <= 600_000
-        ? { connectTimeoutMs: Math.trunc(update.connectTimeoutMs) }
-        : {}),
-      ...(typeof update.terminalFontFamily === 'string' ? { terminalFontFamily: update.terminalFontFamily } : {}),
-      ...(Array.isArray(update.recentCommands) ? { recentCommands: update.recentCommands.slice(0, 30) } : {}),
-    };
-    writeJsonAtomic(this.filePath, next);
-    return next;
+    return this.inner.patch(update);
   }
 
   pushRecentCommand(cmd: string): void {
     const trimmed = cmd.trim();
     if (!trimmed) return;
-    const cur = this.get();
-    const deduped = [trimmed, ...cur.recentCommands.filter((c) => c !== trimmed)].slice(0, 30);
-    this.patch({ recentCommands: deduped });
+    this.inner.update((cur) => ({
+      ...cur,
+      recentCommands: [trimmed, ...cur.recentCommands.filter((c) => c !== trimmed)].slice(0, 30),
+    }));
   }
 }

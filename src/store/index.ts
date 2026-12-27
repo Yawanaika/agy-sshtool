@@ -1,6 +1,6 @@
 /** Unified AGY SSH Tool persistent store. */
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { resolvePluginDataDir } from 'agy-plugin-kit/mcp';
 import { AuditLog } from './audit.js';
 import { GrantsStore } from './grants.js';
 import { HostStore } from './hosts.js';
@@ -30,9 +30,7 @@ export {
 export { FileSecretVault, encryptExportBundle, decryptExportBundle, type SecretVault } from './vault.js';
 
 export function resolveDefaultDataDir(): string {
-  const envDir = process.env['AGY_SSHTOOL_DATA_DIR']?.trim();
-  if (envDir) return path.resolve(envDir);
-  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-sshtool');
+  return resolvePluginDataDir('agy-sshtool', { envVar: 'AGY_SSHTOOL_DATA_DIR' });
 }
 
 export interface SshToolStoreOptions {
