@@ -4,6 +4,15 @@ All notable changes to `agy-sshtool` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+### Changed
+- **Shared Core (`agy-plugin-kit` v1.2.0)**: Migrated `GrantsStore` (`PolicyGrantStore`), `UiStateStore` (`JsonStateStore`), `resolveDefaultDataDir` (`resolvePluginDataDir`), and `bridge` (`AgyAppBridge`) to `agy-plugin-kit@1.2.0`, removing ~108 lines of duplicated store/bridge code while preserving 100% on-disk compatibility.
+- **CI & Docs**: Added `timeout-minutes: 20` and `npm run release:check` (`assertVersionAlignment`) to CI, and added the CI status badge to `README.md` / `README.zh.md`.
+
+### Tests
+- Added `tests/engine-coverage.spec.ts` (+12 tests; 31 total) covering `KnownHostsStore` (`@revoked`, HMAC-SHA1 hashed hosts, wildcards/negation, `strict`/`tofu`/`off`, MITM conflicts), `ProxyCommand` token expansion & real child Duplex lifecycle, circular `Include` & negated wildcards in `~/.ssh/config`, SFTP path normalization & symlink local-boundary guards, `cluster` selectors/isolation, and `McpTerminalRegistry` scrollback eviction, split UTF-8 decoding, ANSI stripping, and KBI auth flows.
+
 ## [1.1.1] - 2026-12-26
 
 ### Fixed
