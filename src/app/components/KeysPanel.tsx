@@ -19,6 +19,8 @@ interface KeyFormState {
   path: string;
   privateKey: string;
   passphrase: string;
+  hasPassphrase: boolean;
+  clearPassphrase: boolean;
   note: string;
 }
 
@@ -29,6 +31,8 @@ const EMPTY_KEY: KeyFormState = {
   path: '~/.ssh/id_ed25519',
   privateKey: '',
   passphrase: '',
+  hasPassphrase: false,
+  clearPassphrase: false,
   note: '',
 };
 
@@ -54,7 +58,11 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
       } else if (form.privateKey.trim() !== '') {
         payload.privateKey = form.privateKey.trim();
       }
-      if (form.passphrase !== '') payload.passphrase = form.passphrase;
+      if (form.clearPassphrase) {
+        payload.passphrase = '';
+      } else if (form.passphrase !== '') {
+        payload.passphrase = form.passphrase;
+      }
 
       const res =
         form.mode === 'create'
@@ -156,6 +164,8 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
                           path: k.path ?? '',
                           privateKey: '',
                           passphrase: '',
+                          hasPassphrase: k.hasPassphrase,
+                          clearPassphrase: false,
                           note: k.note ?? '',
                         })
                       }
@@ -229,9 +239,26 @@ export const KeysPanel: React.FC<Props> = ({ lang, keys, onRefresh, onNotify }) 
                 <input
                   className="input"
                   type="password"
+                  disabled={form.clearPassphrase}
                   value={form.passphrase}
-                  onChange={(e) => setForm({ ...form, passphrase: e.target.value })}
+                  onChange={(e) => setForm({ ...form, passphrase: e.target.value, clearPassphrase: false })}
                 />
+                {form.mode === 'edit' && form.hasPassphrase && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={form.clearPassphrase}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          clearPassphrase: e.target.checked,
+                          ...(e.target.checked ? { passphrase: '' } : {}),
+                        })
+                      }
+                    />
+                    <span>{t.keys.clearPassphrase}</span>
+                  </label>
+                )}
               </div>
               <div className="form-field full">
                 <label className="form-label">{t.keys.note}</label>

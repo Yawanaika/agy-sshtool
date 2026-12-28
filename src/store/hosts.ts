@@ -367,6 +367,39 @@ export class HostStore {
   }
 
   /**
+   * Transitively find all stored host aliases whose `proxyJump` chain depends on `alias`.
+   */
+  findDependentAliases(alias: string): string[] {
+    this.ensureLoaded();
+    const visited = new Set<string>([alias]);
+    const queue: string[] = [alias];
+    const dependents: string[] = [];
+    while (queue.length > 0) {
+      const target = queue.shift()!;
+      for (const host of this.hosts.values()) {
+        if (visited.has(host.alias)) continue;
+        if (host.proxyJump.includes(target)) {
+          visited.add(host.alias);
+          dependents.push(host.alias);
+          queue.push(host.alias);
+        }
+      }
+    }
+    return dependents;
+  }
+
+  private expandAffectedAliases(aliases: Iterable<string>): string[] {
+    const out = new Set<string>();
+    for (const alias of aliases) {
+      out.add(alias);
+      for (const dep of this.findDependentAliases(alias)) {
+        out.add(dep);
+      }
+    }
+    return [...out];
+  }
+
+  /**
    * Dynamically resolve effective authentication credentials for a host entry.
    * When `managedKeyId` is bound, always resolves live from the managed key store so
    * key rotations/passphrase changes take effect immediately without stale copies.
@@ -828,7 +861,7 @@ export class HostStore {
     this.save();
     const summary = this.summarizeKey(updated, [...this.hosts.values()]);
     if (summary.usedBy.length > 0) {
-      this.onHostsAffected?.(summary.usedBy);
+      this.onHostsAffected?.(this.expandAffectedAliases(summary.usedBy));
     }
     return summary;
   }
@@ -858,7 +891,7 @@ export class HostStore {
     this.keys.delete(id);
     this.save();
     if (affectedAliases.length > 0) {
-      this.onHostsAffected?.(affectedAliases);
+      this.onHostsAffected?.(this.expandAffectedAliases(affectedAliases));
     }
     return true;
   }
@@ -892,7 +925,8 @@ export class HostStore {
         continue;
       }
 
-      const hostName = (block.props['hostname'] ?? firstPattern).trim();
+      const rawHostName = (block.props['hostname'] ?? firstPattern).trim();
+      const hostName = rawHostName.replace(/%[hn%]/g, (tok) => (tok === '%%' ? '%' : firstPattern));
       const portRaw = block.props['port'];
       const port = portRaw ? Number(portRaw) : 22;
       const user = (block.props['user'] ?? process.env['USER'] ?? process.env['USERNAME'] ?? 'root').trim();
@@ -900,14 +934,25 @@ export class HostStore {
       const identityAgent = normalizeAgentPath(block.props['identityagent']);
       const forwardAgent = parseForwardAgent(block.props['forwardagent']);
       const proxyJumpRaw = block.props['proxyjump'];
-      const proxyJump =
+      let proxyJump =
         proxyJumpRaw && proxyJumpRaw.toLowerCase() !== 'none'
           ? proxyJumpRaw
               .split(',')
               .map((s) => s.trim())
               .filter(Boolean)
           : [];
-      const proxyCommand = normalizeProxyCommand(block.props['proxycommand']);
+      let proxyCommand = normalizeProxyCommand(block.props['proxycommand']);
+      // OpenSSH first-match-wins precedence between ProxyJump and ProxyCommand (including explicit 'none')
+      const propKeys = Object.keys(block.props);
+      const pjIdx = propKeys.indexOf('proxyjump');
+      const pcIdx = propKeys.indexOf('proxycommand');
+      if (pjIdx !== -1 && pcIdx !== -1) {
+        if (pjIdx < pcIdx) {
+          proxyCommand = undefined;
+        } else {
+          proxyJump = [];
+        }
+      }
 
       try {
         this.validateHostFields(firstPattern, hostName, port, user, proxyJump, proxyCommand);
@@ -1136,10 +1181,12 @@ export class HostStore {
     let importedKeys = 0;
     let importedHosts = 0;
     const skippedHosts: string[] = [];
-    const affectedAliases: string[] = [];
+    const affectedSet = new Set<string>();
+    const overwrittenKeyIds = new Set<string>();
 
     for (const k of validatedKeys) {
       if (this.keys.has(k.id) && !overwrite) continue;
+      if (this.keys.has(k.id)) overwrittenKeyIds.add(k.id);
       this.keys.set(k.id, k);
       importedKeys += 1;
     }
@@ -1149,14 +1196,36 @@ export class HostStore {
         skippedHosts.push(h.alias);
         continue;
       }
-      if (this.hosts.has(h.alias)) affectedAliases.push(h.alias);
+      if (this.hosts.has(h.alias)) affectedSet.add(h.alias);
       this.hosts.set(h.alias, h);
       importedHosts += 1;
     }
 
+    if (overwrittenKeyIds.size > 0) {
+      for (const h of this.hosts.values()) {
+        if (h.auth.kind !== 'key') continue;
+        if (h.auth.managedKeyId && overwrittenKeyIds.has(h.auth.managedKeyId)) {
+          affectedSet.add(h.alias);
+          continue;
+        }
+        if (h.auth.keyPath) {
+          const hostKeyPath = expandHome(h.auth.keyPath);
+          for (const kid of overwrittenKeyIds) {
+            const k = this.keys.get(kid);
+            if (k?.source === 'path' && k.path && expandHome(k.path) === hostKeyPath) {
+              affectedSet.add(h.alias);
+              break;
+            }
+          }
+        }
+      }
+    }
+
     if (importedHosts > 0 || importedKeys > 0) {
       this.save();
-      if (affectedAliases.length > 0) this.onHostsAffected?.(affectedAliases);
+      if (affectedSet.size > 0) {
+        this.onHostsAffected?.(this.expandAffectedAliases(affectedSet));
+      }
     }
     return { importedHosts, importedKeys, skippedHosts };
   }

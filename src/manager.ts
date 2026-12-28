@@ -11,7 +11,10 @@ import { truncateUtf8 } from 'agy-plugin-kit/mcp';
 import {
   assertSafeLocalDownloadPath,
   assertSafeLocalUploadPath,
+  DEFAULT_AGENT_DOWNLOAD_MAX_BYTES,
   findMissingClusterAliases,
+  getCriticalRemoteUploadReason,
+  MAX_CLUSTER_WORKERS,
   MAX_INLINE_TRANSFER_BYTES,
   normalizeAbsoluteRemotePath,
   resolveClusterTargets,
@@ -127,6 +130,8 @@ export class SshToolService {
   readonly store: SshToolStore;
   readonly engine: SshEngine;
   readonly challenges: ChallengeStore;
+  private readonly tunnelProjects = new Map<string, string>();
+  private readonly terminalProjects = new Map<string, string>();
 
   constructor(store?: SshToolStore) {
     this.store = store ?? new SshToolStore();
@@ -135,13 +140,153 @@ export class SshToolService {
       connectTimeoutMs: ui.connectTimeoutMs,
       knownHosts: this.store.knownHosts,
     });
-    // Recycle pooled connections/tunnels/terminals whenever managed keys or imported hosts change
+    // Recycle pooled connections/tunnels/terminals (including ProxyJump dependents) whenever managed keys or imported hosts change
     this.store.hosts.setOnHostsAffected((aliases) => {
+      const unique = new Set<string>();
       for (const alias of aliases) {
-        this.engine.dropAlias(alias);
+        unique.add(alias);
+        for (const dep of this.store.hosts.findDependentAliases(alias)) {
+          unique.add(dep);
+        }
+      }
+      for (const alias of unique) {
+        this.dropSingleAlias(alias);
       }
     });
     this.challenges = new ChallengeStore();
+  }
+
+  private dropSingleAlias(alias: string): void {
+    for (const [id, tun] of this.engine.tunnels) {
+      if (tun.alias === alias) this.tunnelProjects.delete(id);
+    }
+    for (const sess of this.engine.terminals.list()) {
+      if (sess.alias === alias) this.terminalProjects.delete(sess.sessionId);
+    }
+    this.engine.dropAlias(alias);
+  }
+
+  dropAliasAndDependents(alias: string): string[] {
+    const affected = [alias, ...this.store.hosts.findDependentAliases(alias)];
+    for (const a of affected) {
+      this.dropSingleAlias(a);
+    }
+    return affected;
+  }
+
+  closeTerminalsForAlias(alias: string): number {
+    for (const sess of this.engine.terminals.list()) {
+      if (sess.alias === alias) this.terminalProjects.delete(sess.sessionId);
+    }
+    return this.engine.terminals.closeAlias(alias);
+  }
+
+  stopTunnelsForAlias(alias: string): number {
+    for (const [id, tun] of this.engine.tunnels) {
+      if (tun.alias === alias) this.tunnelProjects.delete(id);
+    }
+    return this.engine.stopAllTunnels(alias);
+  }
+
+  /**
+   * Terminate active tunnels and interactive PTY terminals whose required 'rw' grant was revoked.
+   */
+  enforceGrantRevocations(
+    activeProject: string,
+    changedProjectKey?: string,
+  ): { stoppedTunnels: number; closedTerminals: number } {
+    const normActive = normalizeProjectKey(activeProject);
+    const normChanged = changedProjectKey ? normalizeProjectKey(changedProjectKey) : undefined;
+    let stoppedTunnels = 0;
+    let closedTerminals = 0;
+
+    // Prune closed IDs
+    for (const id of [...this.tunnelProjects.keys()]) {
+      if (!this.engine.tunnels.has(id)) this.tunnelProjects.delete(id);
+    }
+
+    for (const [id, tun] of [...this.engine.tunnels]) {
+      const ownerProject = this.tunnelProjects.get(id) ?? normActive;
+      const ownerLostRw = this.effectiveGrant(ownerProject, tun.alias) !== 'rw';
+      const activeLostRw =
+        (normChanged === GLOBAL_PROJECT_KEY || normChanged === normActive) &&
+        this.effectiveGrant(normActive, tun.alias) !== 'rw';
+      if (ownerLostRw || activeLostRw) {
+        this.engine.stopTunnel(id);
+        this.tunnelProjects.delete(id);
+        stoppedTunnels += 1;
+        this.store.audit.record({
+          actor: 'console',
+          projectKey: ownerProject,
+          action: 'tunnel_revoked',
+          alias: tun.alias,
+          command: id,
+          dangerLevel: 'warning',
+          outcome: 'denied',
+          detail: 'Tunnel terminated because host grant no longer allows rw',
+        });
+      }
+    }
+
+    const activeSessions = this.engine.terminals.list();
+    const activeSessionIds = new Set(activeSessions.map((s) => s.sessionId));
+    for (const sid of [...this.terminalProjects.keys()]) {
+      if (!activeSessionIds.has(sid)) this.terminalProjects.delete(sid);
+    }
+
+    for (const sess of activeSessions) {
+      const ownerProject = this.terminalProjects.get(sess.sessionId) ?? normActive;
+      const ownerLostRw = this.effectiveGrant(ownerProject, sess.alias) !== 'rw';
+      const activeLostRw =
+        (normChanged === GLOBAL_PROJECT_KEY || normChanged === normActive) &&
+        this.effectiveGrant(normActive, sess.alias) !== 'rw';
+      if (ownerLostRw || activeLostRw) {
+        this.engine.terminals.close(sess.sessionId);
+        this.terminalProjects.delete(sess.sessionId);
+        closedTerminals += 1;
+        this.store.audit.record({
+          actor: 'console',
+          projectKey: ownerProject,
+          action: 'terminal_revoked',
+          alias: sess.alias,
+          command: sess.sessionId,
+          dangerLevel: 'warning',
+          outcome: 'denied',
+          detail: 'Terminal session closed because host grant no longer allows rw',
+        });
+      }
+    }
+
+    return { stoppedTunnels, closedTerminals };
+  }
+
+  /**
+   * Synchronous hot-path grant re-check for interactive terminal ops (`write`/`attach`/`poll`/`resize`/`auth_response`)
+   * without triggering an MCP `roots/list` RPC. Closes the session immediately if grant was revoked.
+   */
+  assertTerminalGrant(sessionId: string, required: 'ro' | 'rw', fallbackProjectKey: string): void {
+    const alias = this.engine.terminals.getAlias(sessionId);
+    if (!alias) return;
+    const projectKey = this.terminalProjects.get(sessionId) ?? normalizeProjectKey(fallbackProjectKey);
+    const grant = this.effectiveGrant(projectKey, alias);
+    if (grant === 'none') {
+      this.engine.terminals.close(sessionId);
+      this.terminalProjects.delete(sessionId);
+      throw new SshToolError(
+        'UNAUTHORIZED_PROJECT',
+        `Access to SSH host '${alias}' was revoked for project '${projectKey}'; terminal session closed.`,
+        { alias, projectKey },
+      );
+    }
+    if (required === 'rw' && grant !== 'rw') {
+      this.engine.terminals.close(sessionId);
+      this.terminalProjects.delete(sessionId);
+      throw new SshToolError(
+        'READ_ONLY',
+        `Host '${alias}' is now read-only (ro) for project '${projectKey}'; interactive terminal closed.`,
+        { alias, projectKey, grant },
+      );
+    }
   }
 
   effectiveGrant(projectKey: string, alias: string): GrantLevel {
@@ -366,6 +511,15 @@ export class SshToolService {
   }): Promise<ClusterResult[]> {
     const projectKey = normalizeProjectKey(options.projectKey);
     const actionName = options.forceReadOnly ? 'cluster_readonly' : 'cluster';
+    if (
+      options.maxWorkers !== undefined &&
+      (!Number.isInteger(options.maxWorkers) || options.maxWorkers < 1 || options.maxWorkers > MAX_CLUSTER_WORKERS)
+    ) {
+      throw new SshToolError(
+        'INVALID_ARGS',
+        `maxWorkers must be an integer between 1 and ${MAX_CLUSTER_WORKERS}`,
+      );
+    }
     const missingAliases = findMissingClusterAliases(this.engine, options.aliases);
 
     let targets: string[];
@@ -524,41 +678,79 @@ export class SshToolService {
     alias: string,
     localPath: string,
     remotePath: string,
-    options: { recursive?: boolean; projectKey: string; actor: 'agent' | 'console' },
+    options: { recursive?: boolean; projectKey: string; actor: 'agent' | 'console'; challengeId?: string },
   ): Promise<{ bytes: number; files: number }> {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(options.projectKey);
     this.assertGrant(projectKey, alias, 'rw', options.actor, 'upload', `${localPath} -> ${remotePath}`);
 
-    if (options.actor === 'agent') {
-      try {
-        assertSafeLocalUploadPath(localPath, this.store.dataDir);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.store.audit.record({
-          actor: options.actor,
-          projectKey,
-          action: 'upload',
-          alias,
-          command: `${localPath} -> ${remotePath}`,
-          dangerLevel: 'danger',
-          outcome: 'denied',
-          detail: msg,
-        });
-        throw new SshToolError('INVALID_ARGS', msg);
-      }
-    }
-
-    const started = Date.now();
+    const recursive = options.recursive === true;
+    let normalizedRemote: string;
     try {
-      const res = await this.engine.upload(alias, localPath, remotePath, options.recursive === true);
+      normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
+      if (options.actor === 'agent') {
+        assertSafeLocalUploadPath(localPath, this.store.dataDir, recursive);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       this.store.audit.record({
         actor: options.actor,
         projectKey,
         action: 'upload',
         alias,
         command: `${localPath} -> ${remotePath}`,
-        dangerLevel: 'warning',
+        dangerLevel: 'danger',
+        outcome: 'denied',
+        detail: msg,
+      });
+      throw new SshToolError('INVALID_ARGS', msg);
+    }
+
+    let dangerLevel: DangerLevel = 'warning';
+    if (options.actor === 'agent') {
+      const criticalReason = getCriticalRemoteUploadReason(normalizedRemote, recursive);
+      if (criticalReason) {
+        const scopeKey = `upload:${projectKey}:${alias}`;
+        const challengeTarget = `${localPath.trim()} -> ${normalizedRemote}`;
+        if (options.challengeId && this.challenges.consume(options.challengeId, challengeTarget, scopeKey)) {
+          dangerLevel = 'danger';
+        } else {
+          const ch = this.challenges.issue(challengeTarget, scopeKey);
+          this.store.audit.record({
+            actor: options.actor,
+            projectKey,
+            action: 'upload',
+            alias,
+            command: `${localPath} -> ${normalizedRemote}`,
+            dangerLevel: 'danger',
+            outcome: 'needs_confirmation',
+            detail: criticalReason,
+          });
+          throw new SshToolError(
+            'NEEDS_CONFIRMATION',
+            `Critical remote SFTP upload requires explicit user confirmation: ${criticalReason}. Ask the user to confirm, then retry with challenge_id="${ch.id}".`,
+            {
+              challengeId: ch.id,
+              reason: criticalReason,
+              remotePath: normalizedRemote,
+              expiresAt: ch.expiresAt,
+            },
+          );
+        }
+      }
+    }
+
+    const started = Date.now();
+    try {
+      const guard = options.actor === 'agent' ? { dataDir: this.store.dataDir } : undefined;
+      const res = await this.engine.upload(alias, localPath, normalizedRemote, recursive, undefined, guard);
+      this.store.audit.record({
+        actor: options.actor,
+        projectKey,
+        action: 'upload',
+        alias,
+        command: `${localPath} -> ${normalizedRemote}`,
+        dangerLevel,
         outcome: 'ok',
         durationMs: Date.now() - started,
         detail: `${res.files} file(s), ${res.bytes} bytes`,
@@ -571,8 +763,8 @@ export class SshToolService {
         projectKey,
         action: 'upload',
         alias,
-        command: `${localPath} -> ${remotePath}`,
-        dangerLevel: 'warning',
+        command: `${localPath} -> ${normalizedRemote}`,
+        dangerLevel,
         outcome: 'error',
         durationMs: Date.now() - started,
         detail: msg,
@@ -585,7 +777,7 @@ export class SshToolService {
     alias: string,
     remotePath: string,
     localPath: string,
-    options: { projectKey: string; actor: 'agent' | 'console' },
+    options: { projectKey: string; actor: 'agent' | 'console'; maxBytes?: number },
   ): Promise<{ bytes: number }> {
     this.assertHostExists(alias);
     const projectKey = normalizeProjectKey(options.projectKey);
@@ -612,8 +804,14 @@ export class SshToolService {
     }
 
     const started = Date.now();
+    const maxBytes =
+      options.maxBytes !== undefined
+        ? options.maxBytes
+        : options.actor === 'agent'
+          ? DEFAULT_AGENT_DOWNLOAD_MAX_BYTES
+          : undefined;
     try {
-      const res = await this.engine.download(alias, remotePath, localPath);
+      const res = await this.engine.download(alias, remotePath, localPath, undefined, maxBytes);
       this.store.audit.record({
         actor: options.actor,
         projectKey,
@@ -900,6 +1098,7 @@ export class SshToolService {
     this.assertGrant(projectKey, alias, 'rw', options.actor, 'terminal_open');
     try {
       const info = await this.engine.terminals.open(alias, cols, rows);
+      this.terminalProjects.set(info.sessionId, projectKey);
       this.store.audit.record({
         actor: options.actor,
         projectKey,
@@ -929,6 +1128,7 @@ export class SshToolService {
     const projectKey = normalizeProjectKey(options.projectKey);
     const existing = this.engine.terminals.list().find((s) => s.sessionId === sessionId);
     const closed = this.engine.terminals.close(sessionId);
+    this.terminalProjects.delete(sessionId);
     this.store.audit.record({
       actor: options.actor,
       projectKey,
@@ -941,7 +1141,10 @@ export class SshToolService {
     return closed;
   }
 
-  listTunnels(projectKey: string): TunnelInfo[] {
+  listTunnels(projectKey: string, options?: { includeAllForConsole?: boolean }): TunnelInfo[] {
+    if (options?.includeAllForConsole) {
+      return this.engine.listTunnels();
+    }
     const normProject = normalizeProjectKey(projectKey);
     return this.engine.listTunnels().filter((t) => this.effectiveGrant(normProject, t.alias) !== 'none');
   }
@@ -966,6 +1169,7 @@ export class SshToolService {
         remoteHost: opts.remoteHost,
         localPort: opts.localPort,
       });
+      this.tunnelProjects.set(info.id, projectKey);
       this.store.audit.record({
         actor: opts.actor,
         projectKey,
@@ -995,10 +1199,11 @@ export class SshToolService {
   stopTunnel(id: string, projectKey: string, actor: 'agent' | 'console'): boolean {
     const normProject = normalizeProjectKey(projectKey);
     const existing = this.engine.tunnels.get(id);
-    if (existing) {
+    if (existing && actor === 'agent') {
       this.assertGrant(normProject, existing.alias, 'rw', actor, 'tunnel_stop', id);
     }
     const stopped = this.engine.stopTunnel(id);
+    this.tunnelProjects.delete(id);
     this.store.audit.record({
       actor,
       projectKey: normProject,
@@ -1338,6 +1543,7 @@ export async function handleSshExecuteAction(
         recursive: args.recursive,
         projectKey,
         actor: 'agent',
+        challengeId: args.challenge_id,
       });
       return {
         text: `Uploaded ${res.files} file(s) (${res.bytes} bytes) from ${args.local_path} to ${args.alias}:${args.remote_path}`,

@@ -101,18 +101,41 @@ export async function startTunnel(
           destroyQuietly(stream);
           return;
         }
-        const destroy = (): void => {
+        const destroyBoth = (): void => {
           destroyQuietly(socket);
           try {
             stream.close();
           } catch {
             /* gone */
           }
+          destroyQuietly(stream);
         };
-        stream.on('error', destroy);
-        stream.on('close', destroy);
-        socket.on('close', destroy);
-        stream.pipe(socket).pipe(stream);
+        const endSocketGracefully = (): void => {
+          if (!socket.destroyed && !socket.writableEnded) {
+            try {
+              socket.end();
+            } catch {
+              destroyQuietly(socket);
+            }
+          }
+        };
+        stream.on('error', destroyBoth);
+        socket.on('error', destroyBoth);
+        stream.on('end', endSocketGracefully);
+        stream.on('close', endSocketGracefully);
+        socket.on('close', (hadError: boolean) => {
+          if (hadError) {
+            destroyQuietly(stream);
+            return;
+          }
+          try {
+            stream.end();
+          } catch {
+            /* gone */
+          }
+        });
+        stream.pipe(socket);
+        socket.pipe(stream);
       });
     } catch {
       destroyQuietly(socket);
@@ -148,6 +171,7 @@ export async function startTunnel(
     info.state = 'failed';
     info.error = 'ssh link closed while the tunnel was starting';
     abortTunnel(engine, id);
+    throw new Error(info.error);
   }
   return info;
 }

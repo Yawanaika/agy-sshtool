@@ -108,89 +108,155 @@ function resolveInclude(spec: string, baseDir: string): string[] {
   });
 }
 
-function readLines(
+function tokenizeSshArgs(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"' && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === '\\')) {
+        cur += raw[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(cur);
+  return tokens;
+}
+
+function parseConfigFile(
   file: string,
   baseDir: string,
   visited: Set<string>,
   depth: number,
   state: { filesRead: number },
-): string[] {
-  if (depth > MAX_INCLUDE_DEPTH || state.filesRead >= MAX_INCLUDE_FILES) return [];
+  sections: RawSection[],
+  skipped: ImportSkipBlock[],
+  inheritedPattern?: { rawPattern: string; patterns: string[] },
+): void {
+  if (depth > MAX_INCLUDE_DEPTH || state.filesRead >= MAX_INCLUDE_FILES) return;
   let key: string;
   try {
     key = realpathSync(file);
   } catch {
-    return [];
+    return;
   }
-  if (visited.has(key)) return [];
+  if (visited.has(key)) return;
   visited.add(key);
 
   let text: string;
   try {
     const stat = statSync(key);
-    if (!stat.isFile() || stat.size > MAX_CONFIG_FILE_BYTES) return [];
+    if (!stat.isFile() || stat.size > MAX_CONFIG_FILE_BYTES) return;
     state.filesRead += 1;
     text = readFileSync(key, 'utf8');
   } catch {
-    return [];
+    return;
   }
 
-  const out: string[] = [];
+  let current: RawSection | undefined;
+  let activeHostPattern: { rawPattern: string; patterns: string[] } | undefined = inheritedPattern;
+  let inMatchBlock = false;
+
   for (const raw of text.split(/\r?\n/)) {
     const trimmed = raw.trim();
     if (trimmed === '' || trimmed.startsWith('#')) continue;
     const match = LINE_RE.exec(trimmed);
-    if (match === null || match[1]!.toLowerCase() !== 'include') {
-      out.push(trimmed);
-      continue;
-    }
-    for (const spec of match[2]!.trim().split(/\s+/).filter((p) => p !== '')) {
-      for (const included of resolveInclude(spec, baseDir)) {
-        if (state.filesRead >= MAX_INCLUDE_FILES) break;
-        out.push(...readLines(included, baseDir, visited, depth + 1, state));
-      }
-    }
-  }
-  return out;
-}
-
-export function readSshConfigBlocks(configPath: string): SshConfigRead {
-  const skipped: ImportSkipBlock[] = [];
-  const lines = readLines(configPath, dirname(configPath), new Set<string>(), 0, { filesRead: 0 });
-
-  const sections: RawSection[] = [];
-  let current: RawSection | undefined;
-
-  for (const raw of lines) {
-    const match = LINE_RE.exec(raw.trim());
     if (match === null) continue;
-    const key = match[1]!.toLowerCase();
+    const directive = match[1]!.toLowerCase();
     const rawValue = match[2]!.trim();
-    if (key === 'host') {
-      const patterns = rawValue
-        .split(/\s+/)
-        .map((p) => stripQuotes(p))
-        .filter((p) => p !== '');
+
+    if (directive === 'host') {
+      inMatchBlock = false;
+      const patterns = tokenizeSshArgs(rawValue).filter((p) => p !== '');
+      activeHostPattern = { rawPattern: rawValue, patterns };
       current = { rawPattern: rawValue, patterns, props: {} };
       sections.push(current);
       continue;
     }
-    if (key === 'match') {
+
+    if (directive === 'match') {
       skipped.push({ name: 'Match ' + stripQuotes(rawValue), reason: 'match' });
       current = undefined;
+      activeHostPattern = undefined;
+      inMatchBlock = true;
       continue;
     }
+
+    // Ignore all directives (including conditional Includes) inside Match blocks
+    if (inMatchBlock) continue;
+
+    if (directive === 'include') {
+      const beforeCount = sections.length;
+      for (const spec of tokenizeSshArgs(rawValue).filter((p) => p !== '')) {
+        for (const included of resolveInclude(spec, baseDir)) {
+          if (state.filesRead >= MAX_INCLUDE_FILES) break;
+          parseConfigFile(included, baseDir, visited, depth + 1, state, sections, skipped, activeHostPattern);
+        }
+      }
+      // If included files appended sections, force subsequent parent directives to open a continuation
+      // section under the parent's own activeHostPattern so ordering & isolation remain exact.
+      if (sections.length > beforeCount) {
+        current = undefined;
+      }
+      continue;
+    }
+
     const value = stripQuotes(rawValue);
-    // Directives appearing before the first Host/Match apply globally (like Host *)
     if (current === undefined) {
-      current = { rawPattern: '*', patterns: ['*'], props: {} };
+      if (activeHostPattern !== undefined) {
+        current = {
+          rawPattern: activeHostPattern.rawPattern,
+          patterns: activeHostPattern.patterns,
+          props: {},
+        };
+      } else {
+        // Directives appearing before the first Host/Match apply globally (like Host *)
+        current = { rawPattern: '*', patterns: ['*'], props: {} };
+      }
       sections.push(current);
     }
     // OpenSSH first-match-wins within a block
-    if (!(key in current.props)) {
-      current.props[key] = value;
+    if (!(directive in current.props)) {
+      current.props[directive] = value;
     }
   }
+}
+
+export function readSshConfigBlocks(configPath: string): SshConfigRead {
+  const skipped: ImportSkipBlock[] = [];
+  const sections: RawSection[] = [];
+  parseConfigFile(
+    configPath,
+    dirname(configPath),
+    new Set<string>(),
+    0,
+    { filesRead: 0 },
+    sections,
+    skipped,
+  );
 
   // Collect concrete host aliases in order of appearance and report wildcard-only Host blocks
   const concreteAliases: string[] = [];

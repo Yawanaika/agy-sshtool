@@ -74,9 +74,11 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
   const [promptDialog, setPromptDialog] = useState<{ mode: 'mkdir' | 'save_local'; remoteFull?: string; value: string } | null>(null);
   const [dialogBusy, setDialogBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef<number>(0);
 
   const loadDir = async (targetAlias: string, dirPath: string) => {
     if (!targetAlias) return;
+    const reqSeq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res = await bridge.callTool<{
@@ -89,6 +91,7 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
         alias: targetAlias,
         remote_path: dirPath,
       });
+      if (reqSeq !== loadSeqRef.current) return;
       if (!res.ok || !res.data) {
         onNotify(res.error ?? 'Failed to list directory', 'error');
         return;
@@ -99,7 +102,7 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
       setTruncated(res.data.truncated === true);
       setFilterText('');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) setLoading(false);
     }
   };
 
@@ -167,15 +170,20 @@ export const TransferPanel: React.FC<Props> = ({ lang, hosts, initialAlias, init
   };
 
   const handleLocalUpload = async () => {
-    if (!alias || !localUploadPath.trim()) return;
+    const rawLocal = localUploadPath.trim();
+    if (!alias || !rawLocal) return;
+    const baseName = rawLocal.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+    if (!baseName || baseName === '.' || baseName === '..' || baseName === '~' || /^[a-zA-Z]:$/.test(baseName)) {
+      onNotify(t.transfer.invalidLocalPath, 'error');
+      return;
+    }
     setBusyTransfer(true);
     try {
-      const baseName = localUploadPath.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'upload';
       const dst = joinPosix(remotePath, baseName);
       const res = await bridge.callTool<{ bytes: number; files: number }>('app_sftp', {
         op: 'upload_local',
         alias,
-        local_path: localUploadPath.trim(),
+        local_path: rawLocal,
         remote_path: dst,
         recursive: recursiveUpload,
       });

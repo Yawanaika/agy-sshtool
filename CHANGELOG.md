@@ -4,6 +4,21 @@ All notable changes to `agy-sshtool` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-28
+
+### Security
+- **Quote-Aware Read-Only Command Guard**: Replaced raw redirection regexes with quote-aware scanning to block numeric FD redirections (`1>`, `1>>`, `2>`) while allowing valid quoted expressions (`awk '$5 > 100'`, `jq 'select(.n > 0)'`); consistently unescaped backslash-obfuscated arguments; moved mutating/exec-capable utilities (`env`, `mount`, `sort`, `rg`, `journalctl`, `yq`, `dmesg`, `hostnamectl`, etc.) into dedicated read-only validators; tightened `sed`, `awk`, `git`, `curl`, `openssl`, and `service <unit>` rules.
+- **Recursive SFTP Boundary & Download Safety**: Blocked recursive agent uploads from ancestors of sensitive local directories (`~`, `.ssh`, `.aws`, `.gemini`, `dataDir`) with per-entry `lstat`/`realpath` checks; gated agent uploads to critical remote system/auth files behind `NEEDS_CONFIRMATION`; enforced regular-file, streaming byte-cap, and atomic temp-file writes on downloads.
+- **Grant Revocation & Redaction**: Automatically closed active tunnels and terminals when host grants are revoked; redacted `recentCommands` in `ui-state.json` and terminal scrollback sent to AI; defaulted `resolveModelProjectPath` to `trustRequestedWhenNoRoots: false`.
+
+### Fixed
+- **SSH Config, Engine, Terminal & Tunnels**: Fixed `~/.ssh/config` `Match` directives leaking as `Host *`, quoted `Include` paths with spaces, and `%h`/`%n` expansion; preserved output on signal-terminated `execCommand` (`SIGKILL`/OOM); handled RFC 4256 empty KBI (`prompts.length === 0`); added monotonic `authSeq` to stop KBI polling storms and support multi-step 2FA; added `ProxyJump` `forwardOut` timeout and cascading pool invalidation on bastion/key updates; fixed `uploadBuffer`/`downloadBuffer` abrupt-close races, `pty.ts` pending shell timeout, `startTunnel` listen-drop race, and graceful `socket.end()`.
+- **Console UI & Shared Kit**: Upgraded to `agy-plugin-kit@^1.2.2`, added `mtime/size` caching to `KnownHostsStore`, surfaced Known Hosts management in `HostsPanel`, added `clearPassphrase` in `KeysPanel`, and fixed `TunnelsPanel` host selector lock, `TerminalPanel` attach/session pruning, `AuditPanel` stale query closure, and `TransferPanel` request sequencing.
+- **CI / Release**: Aligned CI to `npm ci --ignore-scripts` and updated `release.yml` to use `agy-plugin-kit/cli` `assertVersionAlignment({ expectedTag })` with prerelease dist-tag support.
+
+### Tests
+- Added `tests/security-regression.spec.ts` (37 total tests) covering command guard bypasses, recursive SFTP exfiltration, `Match` isolation, signal-terminated exec, empty/multi-step KBI, and tunnel/stream edge cases.
+
 ## [1.2.0] - 2026-12-27
 
 ### Changed

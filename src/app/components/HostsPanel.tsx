@@ -18,7 +18,14 @@ import {
 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
-import type { HostKeyPolicy, ImportConfigResult, SshKeySummary, SshPanelHostSummary, TestResult } from '../types';
+import type {
+  HostKeyPolicy,
+  ImportConfigResult,
+  KnownHostRecord,
+  SshKeySummary,
+  SshPanelHostSummary,
+  TestResult,
+} from '../types';
 
 interface Props {
   lang: Lang;
@@ -114,6 +121,12 @@ export const HostsPanel: React.FC<Props> = ({
   const [backupPass, setBackupPass] = useState('');
   const [backupJson, setBackupJson] = useState('');
   const [backupOverwrite, setBackupOverwrite] = useState(false);
+
+  // Known Hosts dialog
+  const [knownHostsOpen, setKnownHostsOpen] = useState(false);
+  const [knownHosts, setKnownHosts] = useState<KnownHostRecord[]>([]);
+  const [knownHostsLoading, setKnownHostsLoading] = useState(false);
+  const [removingHostPort, setRemovingHostPort] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialAlias) setSearch(initialAlias);
@@ -370,6 +383,43 @@ export const HostsPanel: React.FC<Props> = ({
     closeBackupModal();
   };
 
+  const loadKnownHosts = async () => {
+    setKnownHostsLoading(true);
+    try {
+      const res = await bridge.callTool<{ entries: KnownHostRecord[] }>('app_hosts', { op: 'known_hosts_list' });
+      if (res.ok && res.data?.entries) {
+        setKnownHosts(res.data.entries);
+      } else if (!res.ok) {
+        onNotify(res.error ?? 'Failed to load known hosts', 'error');
+      }
+    } finally {
+      setKnownHostsLoading(false);
+    }
+  };
+
+  const openKnownHosts = () => {
+    setKnownHostsOpen(true);
+    void loadKnownHosts();
+  };
+
+  const handleRemoveKnownHost = async (hostPort: string) => {
+    setRemovingHostPort(hostPort);
+    try {
+      const res = await bridge.callTool<{ removed: boolean }>('app_hosts', {
+        op: 'known_hosts_remove',
+        host_port: hostPort,
+      });
+      if (!res.ok) {
+        onNotify(res.error ?? 'Failed to remove known host', 'error');
+        return;
+      }
+      setKnownHosts((prev) => prev.filter((item) => item.hostPort !== hostPort));
+      onNotify(`${t.hosts.knownHostRemoved}: ${hostPort}`, 'success');
+    } finally {
+      setRemovingHostPort(null);
+    }
+  };
+
   const handleAttachRef = async (h: SshPanelHostSummary) => {
     const ref = `@ssh:${h.alias} (${h.user}@${h.host}:${h.port}${h.environment ? ` [${h.environment}]` : ''})`;
     const status = await bridge.attachContext(`@ssh:${h.alias}`, ref, {
@@ -407,6 +457,9 @@ export const HostsPanel: React.FC<Props> = ({
         </button>
         <button className="btn" onClick={() => setBackupOpen(true)}>
           <Download size={14} /> {t.hosts.backup}
+        </button>
+        <button className="btn" onClick={openKnownHosts}>
+          <Shield size={14} /> {t.hosts.knownHosts}
         </button>
         <button className="btn" onClick={() => void onRefresh()}>
           <RefreshCw size={13} /> {t.common.refresh}
@@ -919,6 +972,82 @@ export const HostsPanel: React.FC<Props> = ({
             />
             <div className="modal-footer">
               <button className="btn" onClick={closeBackupModal}>
+                {t.common.close}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Known Hosts Modal */}
+      {knownHostsOpen && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: 'min(720px, 100%)' }}>
+            <div className="modal-header">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Shield size={14} /> {t.hosts.knownHostsTitle}
+              </span>
+              <button className="btn btn-sm btn-icon" onClick={() => setKnownHostsOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <p className="muted" style={{ margin: '4px 0 10px', fontSize: 11.5 }}>
+              {t.hosts.knownHostsHint}
+            </p>
+            <div className="toolbar" style={{ marginBottom: 8 }}>
+              <button className="btn btn-sm" disabled={knownHostsLoading} onClick={() => void loadKnownHosts()}>
+                <RefreshCw size={12} /> {t.common.refresh}
+              </button>
+            </div>
+            {knownHostsLoading && knownHosts.length === 0 ? (
+              <div className="empty-state">{t.common.loading}</div>
+            ) : knownHosts.length === 0 ? (
+              <div className="empty-state">{t.hosts.knownHostsEmpty}</div>
+            ) : (
+              <div style={{ maxHeight: 340, overflowY: 'auto' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>{t.hosts.hostPort}</th>
+                      <th>{t.hosts.keyType}</th>
+                      <th>{t.hosts.fingerprint}</th>
+                      <th>{t.hosts.source}</th>
+                      <th style={{ width: 70 }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {knownHosts.map((kh) => (
+                      <tr key={kh.hostPort}>
+                        <td className="mono">{kh.hostPort}</td>
+                        <td className="mono">{kh.keyType}</td>
+                        <td
+                          className="mono"
+                          title={kh.fingerprint}
+                          style={{ maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        >
+                          {kh.fingerprint}
+                        </td>
+                        <td>
+                          <span className="badge">{kh.source}</span>
+                        </td>
+                        <td>
+                          <button
+                            className="btn btn-sm btn-danger btn-icon"
+                            disabled={removingHostPort === kh.hostPort}
+                            title={t.common.delete}
+                            onClick={() => void handleRemoveKnownHost(kh.hostPort)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setKnownHostsOpen(false)}>
                 {t.common.close}
               </button>
             </div>

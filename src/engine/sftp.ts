@@ -5,7 +5,18 @@
  * - upload / download (strict absolute remote path validation + Agent local sensitive path boundaries)
  * - uploadBuffer / downloadBuffer (strict 5 MiB cap for MCP App inline transfers)
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, relative, resolve as resolvePath } from 'node:path';
 import type { Client, SFTPWrapper } from 'ssh2';
@@ -14,6 +25,7 @@ import { expandHome } from '../store/hosts.js';
 import { withClient, type PoolEngine } from './connection-pool.js';
 
 export const MAX_INLINE_TRANSFER_BYTES = 5 * 1024 * 1024; // 5 MiB
+export const DEFAULT_AGENT_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB
 
 const CRITICAL_REMOTE_ROOTS = new Set([
   '/',
@@ -38,6 +50,40 @@ const SENSITIVE_FILENAMES = new Set([
   'id_dsa',
   'authorized_keys',
 ]);
+
+const CRITICAL_REMOTE_UPLOAD_FILES = new Set([
+  '/etc/sudoers',
+  '/etc/ssh/sshd_config',
+  '/etc/crontab',
+  '/etc/passwd',
+  '/etc/shadow',
+]);
+
+export function getCriticalRemoteUploadReason(remotePath: string, recursive = false): string | undefined {
+  const normalized = normalizeAbsoluteRemotePath(remotePath);
+  if (CRITICAL_REMOTE_UPLOAD_FILES.has(normalized)) {
+    return `Uploading to critical remote system/auth file '${normalized}'`;
+  }
+  if (normalized.startsWith('/etc/sudoers.d/') || normalized.startsWith('/etc/ssh/sshd_config.d/')) {
+    return `Uploading to critical remote privilege/SSH config path '${normalized}'`;
+  }
+  if (normalized === '/.ssh/authorized_keys' || normalized.endsWith('/.ssh/authorized_keys')) {
+    return `Uploading to remote SSH authorized_keys file '${normalized}'`;
+  }
+  if (
+    recursive &&
+    (normalized === '/' ||
+      normalized === '/etc' ||
+      normalized === '/etc/ssh' ||
+      normalized === '/etc/sudoers.d' ||
+      normalized === '/etc/ssh/sshd_config.d' ||
+      normalized === '/.ssh' ||
+      normalized.endsWith('/.ssh'))
+  ) {
+    return `Recursive upload targeting critical remote system/auth directory '${normalized}'`;
+  }
+  return undefined;
+}
 
 export function normalizeAbsoluteRemotePath(remotePath: string): string {
   if (typeof remotePath !== 'string' || remotePath.trim() === '') {
@@ -98,14 +144,7 @@ function isLocalPathInside(candidate: string, blockedRoot: string): boolean {
   return cand.startsWith(prefix);
 }
 
-/**
- * Guard against an AI agent exfiltrating sensitive local credentials/configs via SFTP upload.
- */
-export function assertSafeLocalUploadPath(localPath: string, dataDir?: string): string {
-  if (!localPath || localPath.trim() === '' || localPath.includes('\0')) {
-    throw new Error('Invalid localPath');
-  }
-  const resolved = resolveWithExistingRealpath(localPath);
+function getBlockedLocalUploadRoots(dataDir?: string): string[] {
   const home = homedir();
   const blockedRoots: string[] = [
     join(home, '.ssh'),
@@ -121,15 +160,41 @@ export function assertSafeLocalUploadPath(localPath: string, dataDir?: string): 
     join(home, '.gemini', 'antigravity', 'plugin_data'),
   ];
   if (dataDir) blockedRoots.push(dataDir);
+  return blockedRoots;
+}
 
+function assertResolvedPathNotSensitive(resolved: string, displayPath: string, blockedRoots: string[]): void {
   for (const blocked of blockedRoots) {
     if (isLocalPathInside(resolved, blocked)) {
-      throw new Error(`Refusing agent SFTP upload from sensitive local path: '${localPath}'`);
+      throw new Error(`Refusing agent SFTP upload from sensitive local path: '${displayPath}'`);
     }
   }
   const base = basename(resolved).toLowerCase();
   if (SENSITIVE_FILENAMES.has(base)) {
     throw new Error(`Refusing agent SFTP upload of sensitive credential file: '${base}'`);
+  }
+}
+
+/**
+ * Guard against an AI agent exfiltrating sensitive local credentials/configs via SFTP upload.
+ */
+export function assertSafeLocalUploadPath(localPath: string, dataDir?: string, recursive = false): string {
+  if (!localPath || localPath.trim() === '' || localPath.includes('\0')) {
+    throw new Error('Invalid localPath');
+  }
+  const resolved = resolveWithExistingRealpath(localPath);
+  const blockedRoots = getBlockedLocalUploadRoots(dataDir);
+
+  assertResolvedPathNotSensitive(resolved, localPath, blockedRoots);
+
+  if (recursive) {
+    for (const blocked of blockedRoots) {
+      if (isLocalPathInside(blocked, resolved)) {
+        throw new Error(
+          `Refusing recursive agent SFTP upload from ancestor of sensitive local path: '${localPath}'`,
+        );
+      }
+    }
   }
   return resolved;
 }
@@ -174,13 +239,29 @@ export function assertSafeLocalDownloadPath(localPath: string, dataDir?: string)
   return resolved;
 }
 
-export function walkLocalDir(root: string): string[] {
+export interface LocalUploadGuard {
+  dataDir?: string;
+}
+
+export function walkLocalDir(root: string, guard?: LocalUploadGuard): string[] {
   const files: string[] = [];
+  const blockedRoots = guard ? getBlockedLocalUploadRoots(guard.dataDir) : undefined;
+  const checkEntry = (entryPath: string): void => {
+    if (!blockedRoots) return;
+    const real = realpathSync(entryPath);
+    assertResolvedPathNotSensitive(real, entryPath, blockedRoots);
+    const base = basename(entryPath).toLowerCase();
+    if (SENSITIVE_FILENAMES.has(base)) {
+      throw new Error(`Refusing agent SFTP upload of sensitive credential file: '${base}'`);
+    }
+  };
   const visit = (dir: string): void => {
+    checkEntry(dir);
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
       const stat = lstatSync(full);
       if (stat.isSymbolicLink()) continue;
+      checkEntry(full);
       if (stat.isDirectory()) visit(full);
       else if (stat.isFile()) files.push(relative(root, full).replaceAll('\\', '/'));
     }
@@ -278,12 +359,26 @@ function fastTransfer(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const file = kind === 'put' ? dst : src;
-    const finalSize = (): number => statSync(kind === 'put' ? src : dst).size;
     let last = 0;
     let lastEmit = 0;
     let prevEmit = Date.now();
+    const finalSize = (): number => {
+      try {
+        return statSync(kind === 'put' ? src : dst).size;
+      } catch {
+        return last;
+      }
+    };
     if (kind === 'put') {
-      onProgress?.({ phase: 'transferring', file, transferred: 0, total: statSync(src).size, percent: 0 });
+      let initialTotal = 0;
+      try {
+        initialTotal = statSync(src).size;
+      } catch (err) {
+        onProgress?.({ phase: 'error', file, transferred: 0, total: 0, percent: 0, error: String(err) });
+        reject(err);
+        return;
+      }
+      onProgress?.({ phase: 'transferring', file, transferred: 0, total: initialTotal, percent: 0 });
     }
     const step = (transferred: number, _chunk: number, total: number): void => {
       const now = Date.now();
@@ -316,6 +411,12 @@ function fastTransfer(
   });
 }
 
+function isRemoteRegularFile(stat: { isDirectory: () => boolean; isFile?: () => boolean; mode?: number }): boolean {
+  if (typeof stat.isFile === 'function') return stat.isFile();
+  if (typeof stat.mode === 'number') return (stat.mode & 0o170000) === 0o100000;
+  return !stat.isDirectory();
+}
+
 export async function upload(
   engine: PoolEngine,
   alias: string,
@@ -323,10 +424,12 @@ export async function upload(
   remotePath: string,
   recursive: boolean,
   onProgress?: (progress: TransferProgress) => void,
+  guard?: LocalUploadGuard,
 ): Promise<{ bytes: number; files: number }> {
   const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
-  const local = resolvePath(expandHome(localPath));
+  const local = guard ? assertSafeLocalUploadPath(localPath, guard.dataDir, recursive) : resolvePath(expandHome(localPath));
   if (!existsSync(local)) throw new Error(`local path not found: '${localPath}'`);
+  const blockedRoots = guard ? getBlockedLocalUploadRoots(guard.dataDir) : undefined;
 
   return withClient(engine, alias, (client, markStarted) =>
     withSftp(client, markStarted, async (sftp) => {
@@ -335,7 +438,7 @@ export async function upload(
       let files: string[];
       if (stat.isDirectory()) {
         if (!recursive) throw new Error(`'${localPath}' is a directory — enable recursive upload`);
-        files = walkLocalDir(local);
+        files = walkLocalDir(local, guard);
         await ensureRemoteDir(sftp, normalizedRemote, ensuredDirs);
       } else {
         files = [''];
@@ -345,11 +448,23 @@ export async function upload(
       const baseRemote = normalizedRemote.replace(/\/$/, '');
       for (const rel of files) {
         const src = rel === '' ? local : join(local, rel);
+        if (blockedRoots) {
+          const lstat = lstatSync(src);
+          if (rel !== '' && lstat.isSymbolicLink()) {
+            throw new Error(`Refusing agent SFTP upload of symlink: '${src}'`);
+          }
+          const real = realpathSync(src);
+          assertResolvedPathNotSensitive(real, src, blockedRoots);
+        }
         const remoteRel = rel.split(/[\\/]/).join('/');
         const dst = rel === '' ? normalizedRemote : `${baseRemote}/${remoteRel}`;
         if (rel !== '') await ensureRemoteDir(sftp, posix.dirname(dst), ensuredDirs);
         await fastTransfer(sftp, 'put', src, dst, engine.opts.sftpConcurrency, onProgress);
-        bytes += statSync(src).size;
+        try {
+          bytes += statSync(src).size;
+        } catch {
+          /* file removed after transfer */
+        }
       }
       return { bytes, files: files.length };
     }),
@@ -367,20 +482,123 @@ export async function download(
   const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
   return withClient(engine, alias, (client, markStarted) =>
     withSftp(client, markStarted, async (sftp) => {
-      const stat = await new Promise<{ isDirectory: () => boolean; size?: number }>((resolve, reject) => {
-        sftp.stat(normalizedRemote, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
-      });
+      const stat = await new Promise<{ isDirectory: () => boolean; isFile?: () => boolean; mode?: number; size?: number }>(
+        (resolve, reject) => {
+          sftp.stat(normalizedRemote, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
+        },
+      );
       if (stat.isDirectory()) {
         throw new Error(`'${normalizedRemote}' is a directory — download individual files instead`);
+      }
+      if (!isRemoteRegularFile(stat)) {
+        throw new Error(`'${normalizedRemote}' is not a regular file (special files, FIFOs, and devices cannot be downloaded)`);
       }
       if (maxBytes !== undefined && typeof stat.size === 'number' && stat.size > maxBytes) {
         throw new Error(`remote file exceeds maximum download size (${stat.size} > ${maxBytes} bytes)`);
       }
       const local = resolvePath(expandHome(localPath));
       if (!existsSync(dirname(local))) mkdirSync(dirname(local), { recursive: true });
-      await fastTransfer(sftp, 'get', normalizedRemote, local, engine.opts.sftpConcurrency, onProgress);
-      const bytes = statSync(local).size;
-      return { bytes };
+      const tmpPath = join(dirname(local), `.${basename(local)}.agy-tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+
+      const expectedTotal = typeof stat.size === 'number' ? stat.size : 0;
+      let transferred = 0;
+      let last = 0;
+      let lastEmit = 0;
+      let prevEmit = Date.now();
+      onProgress?.({ phase: 'transferring', file: normalizedRemote, transferred: 0, total: expectedTotal, percent: 0 });
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const rs = sftp.createReadStream(normalizedRemote);
+          const ws = createWriteStream(tmpPath);
+          let rsEnded = false;
+          let wsFinished = false;
+          let settled = false;
+
+          const fail = (err: unknown): void => {
+            if (settled) return;
+            settled = true;
+            try {
+              rs.destroy();
+            } catch {
+              /* closed */
+            }
+            try {
+              ws.destroy();
+            } catch {
+              /* closed */
+            }
+            reject(err instanceof Error ? err : new Error(String(err)));
+          };
+
+          rs.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            transferred += chunk.length;
+            if (maxBytes !== undefined && transferred > maxBytes) {
+              fail(new Error(`remote file exceeds maximum download size (${transferred} > ${maxBytes} bytes)`));
+              return;
+            }
+            const now = Date.now();
+            if (now - lastEmit >= 100 || (expectedTotal > 0 && transferred >= expectedTotal)) {
+              lastEmit = now;
+              const windowSec = (now - prevEmit) / 1000;
+              const total = Math.max(expectedTotal, transferred);
+              onProgress?.({
+                phase: 'transferring',
+                file: normalizedRemote,
+                transferred,
+                total,
+                percent: total > 0 ? Math.round((transferred / total) * 1000) / 10 : 0,
+                speedBps: windowSec > 0 ? Math.round((transferred - last) / windowSec) : undefined,
+              });
+              prevEmit = now;
+              last = transferred;
+            }
+            if (!ws.write(chunk)) {
+              rs.pause();
+              ws.once('drain', () => {
+                if (!settled) rs.resume();
+              });
+            }
+          });
+
+          rs.on('error', fail);
+          ws.on('error', fail);
+          rs.on('end', () => {
+            rsEnded = true;
+            ws.end();
+          });
+          rs.on('close', () => {
+            if (!rsEnded && !settled) {
+              fail(new Error('SFTP download stream closed before end'));
+            }
+          });
+          ws.on('finish', () => {
+            wsFinished = true;
+          });
+          ws.on('close', () => {
+            if (settled) return;
+            if (rsEnded && wsFinished) {
+              settled = true;
+              resolve();
+            } else {
+              fail(new Error('Local write stream closed before finish'));
+            }
+          });
+        });
+
+        renameSync(tmpPath, local);
+        onProgress?.({ phase: 'done', file: normalizedRemote, transferred, total: transferred, percent: 100 });
+        return { bytes: transferred };
+      } catch (error) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          /* best effort cleanup */
+        }
+        onProgress?.({ phase: 'error', file: normalizedRemote, transferred: 0, total: 0, percent: 0, error: String(error) });
+        throw error;
+      }
     }),
   );
 }
@@ -402,9 +620,23 @@ export async function uploadBuffer(
     withSftp(client, markStarted, async (sftp) => {
       await ensureRemoteDir(sftp, posix.dirname(normalizedRemote));
       await new Promise<void>((resolve, reject) => {
+        let finished = false;
+        let settled = false;
         const ws = sftp.createWriteStream(normalizedRemote);
-        ws.on('error', reject);
-        ws.on('close', () => resolve());
+        ws.on('finish', () => {
+          finished = true;
+        });
+        ws.on('error', (err: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        });
+        ws.on('close', () => {
+          if (settled) return;
+          settled = true;
+          if (finished) resolve();
+          else reject(new Error('SFTP upload stream closed before finish'));
+        });
         ws.end(content);
       });
       return { bytes: content.length };
@@ -421,11 +653,16 @@ export async function downloadBuffer(
   const normalizedRemote = normalizeAbsoluteRemotePath(remotePath);
   return withClient(engine, alias, (client, markStarted) =>
     withSftp(client, markStarted, async (sftp) => {
-      const stat = await new Promise<{ isDirectory: () => boolean; size?: number }>((resolve, reject) => {
-        sftp.stat(normalizedRemote, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
-      });
+      const stat = await new Promise<{ isDirectory: () => boolean; isFile?: () => boolean; mode?: number; size?: number }>(
+        (resolve, reject) => {
+          sftp.stat(normalizedRemote, (err, stats) => (err !== undefined ? reject(err) : resolve(stats)));
+        },
+      );
       if (stat.isDirectory()) {
         throw new Error(`'${normalizedRemote}' is a directory — download individual files instead`);
+      }
+      if (!isRemoteRegularFile(stat)) {
+        throw new Error(`'${normalizedRemote}' is not a regular file (special files, FIFOs, and devices cannot be downloaded)`);
       }
       if (typeof stat.size === 'number' && stat.size > maxBytes) {
         throw new Error(
@@ -435,8 +672,11 @@ export async function downloadBuffer(
       const chunks: Buffer[] = [];
       let total = 0;
       await new Promise<void>((resolve, reject) => {
+        let ended = false;
+        let settled = false;
         const rs = sftp.createReadStream(normalizedRemote);
         rs.on('data', (chunk: Buffer) => {
+          if (settled) return;
           total += chunk.length;
           if (total > maxBytes) {
             rs.destroy(new Error(`File exceeds ${maxBytes} bytes limit`));
@@ -444,8 +684,23 @@ export async function downloadBuffer(
           }
           chunks.push(chunk);
         });
-        rs.on('error', reject);
-        rs.on('end', () => resolve());
+        rs.on('error', (err: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(err);
+        });
+        rs.on('end', () => {
+          ended = true;
+          if (settled) return;
+          settled = true;
+          resolve();
+        });
+        rs.on('close', () => {
+          if (settled) return;
+          settled = true;
+          if (ended) resolve();
+          else reject(new Error('SFTP download stream closed before end'));
+        });
       });
       const data = Buffer.concat(chunks);
       return { data, bytes: data.length };

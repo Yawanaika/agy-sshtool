@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { bridge } from '../bridge';
 import { useT, type Lang } from '../i18n';
@@ -17,12 +17,10 @@ export const AuditPanel: React.FC<Props> = ({ lang, initialAlias, isVisible }) =
   const [dangerLevel, setDangerLevel] = useState('');
   const [query, setQuery] = useState(initialAlias ?? '');
   const [loading, setLoading] = useState(false);
+  const prevInitialAliasRef = useRef<string | undefined>(initialAlias);
 
-  useEffect(() => {
-    if (initialAlias) setQuery(initialAlias);
-  }, [initialAlias]);
-
-  const load = async () => {
+  const load = async (overrideQuery?: string) => {
+    const effectiveQuery = (overrideQuery !== undefined ? overrideQuery : query).trim();
     setLoading(true);
     try {
       const res = await bridge.callTool<{ entries: AuditEntry[] }>('app_grants', {
@@ -30,7 +28,7 @@ export const AuditPanel: React.FC<Props> = ({ lang, initialAlias, isVisible }) =
         limit: 200,
         outcome: outcome || undefined,
         danger_level: dangerLevel || undefined,
-        query: query.trim() || undefined,
+        query: effectiveQuery || undefined,
       });
       if (res.ok && res.data?.entries) setEntries(res.data.entries);
     } finally {
@@ -39,8 +37,17 @@ export const AuditPanel: React.FC<Props> = ({ lang, initialAlias, isVisible }) =
   };
 
   useEffect(() => {
+    if (initialAlias !== prevInitialAliasRef.current) {
+      prevInitialAliasRef.current = initialAlias;
+      const nextQuery = initialAlias ?? '';
+      setQuery(nextQuery);
+      if (isVisible) void load(nextQuery);
+    }
+  }, [initialAlias, isVisible]);
+
+  useEffect(() => {
     if (isVisible) void load();
-  }, [isVisible, outcome, dangerLevel, initialAlias]);
+  }, [isVisible, outcome, dangerLevel]);
 
   return (
     <div className="panel-scroll">

@@ -11,6 +11,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { redactText } from 'agy-plugin-kit/redact';
 import type { TerminalAuthPrompt, TerminalPollResult, TerminalSessionInfo } from '../protocol.js';
 import type { KeyboardInteractiveHandler } from './connection-pool.js';
 import type { ShellSession } from './pty.js';
@@ -42,6 +43,7 @@ interface HostedMcpTerminal {
   truncatedBeforeSeq: number;
   exitCode?: number | null;
   exitError?: string;
+  authSeq: number;
   pendingAuth?: TerminalAuthPrompt;
   pendingAuthFinish?: (responses: string[]) => void;
   waiters: Set<() => void>;
@@ -98,6 +100,10 @@ export class McpTerminalRegistry {
     return [...this.sessions.values()].map((s) => this.toInfo(s));
   }
 
+  getAlias(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.alias;
+  }
+
   async open(alias: string, cols = 100, rows = 28): Promise<TerminalSessionInfo> {
     // Reclaim exited sessions first before enforcing concurrent active session limit
     if (this.sessions.size >= this.maxSessions) {
@@ -128,6 +134,7 @@ export class McpTerminalRegistry {
       bufferBytes: 0,
       lastSeq: 0,
       truncatedBeforeSeq: 0,
+      authSeq: 0,
       waiters: new Set(),
     };
     this.sessions.set(session.id, session);
@@ -219,11 +226,14 @@ export class McpTerminalRegistry {
     return true;
   }
 
-  async poll(sessionId: string, afterSeq: number, waitMs = 450): Promise<TerminalPollResult | null> {
+  async poll(sessionId: string, afterSeq: number, waitMs = 450, afterAuthSeq?: number): Promise<TerminalPollResult | null> {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
 
-    const hasNew = session.lastSeq > afterSeq || session.state === 'exited' || session.pendingAuth !== undefined;
+    const hasUnseenAuth =
+      session.pendingAuth !== undefined &&
+      (afterAuthSeq === undefined || session.pendingAuth.authSeq > afterAuthSeq);
+    const hasNew = session.lastSeq > afterSeq || session.state === 'exited' || hasUnseenAuth;
     if (!hasNew && waitMs > 0) {
       await this.waitForEvent(session, Math.min(waitMs, 800));
     }
@@ -259,9 +269,13 @@ export class McpTerminalRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return '';
     const raw = session.chunks.map((c) => c.data).join('');
-    // Strip ANSI escape sequences for clean context attachment
-    const plain = raw.replace(/\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*(\x07|\x1B\\)/g, '');
-    return plain.length > maxChars ? plain.slice(-maxChars) : plain;
+    // Strip ANSI CSI and OSC escape sequences (non-greedy across ST-terminated OSC sequences)
+    const plain = raw.replace(
+      /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\](?:[^\x07\x1B]|\x1B(?!\\))*(?:\x07|\x1B\\)/g,
+      '',
+    );
+    const redacted = redactText(plain);
+    return redacted.length > maxChars ? redacted.slice(-maxChars) : redacted;
   }
 
   dispose(): void {
@@ -343,7 +357,16 @@ export class McpTerminalRegistry {
         finish([]);
         return;
       }
-      session.pendingAuth = { name, instructions, prompts };
+      if (prompts.length === 0) {
+        if (instructions && instructions.trim() !== '') {
+          const normalized = instructions.replace(/\r?\n/g, '\r\n');
+          this.pushChunk(session, normalized.endsWith('\r\n') ? normalized : `${normalized}\r\n`);
+        }
+        finish([]);
+        return;
+      }
+      session.authSeq += 1;
+      session.pendingAuth = { authSeq: session.authSeq, name, instructions, prompts };
       session.pendingAuthFinish = finish;
       this.notifyWaiters(session);
     };

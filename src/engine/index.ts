@@ -34,6 +34,7 @@ import {
   removeRemote,
   upload,
   uploadBuffer,
+  type LocalUploadGuard,
   type LsDetailedResult,
 } from './sftp.js';
 import { McpTerminalRegistry } from './terminal-sessions.js';
@@ -42,12 +43,15 @@ import { listTunnels, startTunnel, stopAllTunnels, stopTunnel, type TunnelRecord
 export type { EngineOptions, KeyboardInteractiveHandler, PoolRecord, ResolvedEngineOptions } from './connection-pool.js';
 export type { ShellSession } from './pty.js';
 export type { TunnelRecord } from './tunnel.js';
-export type { LsDetailedResult } from './sftp.js';
+export type { LocalUploadGuard, LsDetailedResult } from './sftp.js';
 export {
   assertSafeLocalDownloadPath,
   assertSafeLocalUploadPath,
+  DEFAULT_AGENT_DOWNLOAD_MAX_BYTES,
+  getCriticalRemoteUploadReason,
   MAX_INLINE_TRANSFER_BYTES,
   normalizeAbsoluteRemotePath,
+  walkLocalDir,
 } from './sftp.js';
 export {
   findMissingClusterAliases,
@@ -114,8 +118,9 @@ export class SshEngine {
     remotePath: string,
     recursive: boolean,
     onProgress?: (progress: TransferProgress) => void,
+    guard?: LocalUploadGuard,
   ): Promise<{ bytes: number; files: number }> {
-    return upload(this, alias, localPath, remotePath, recursive, onProgress);
+    return upload(this, alias, localPath, remotePath, recursive, onProgress, guard);
   }
 
   async download(

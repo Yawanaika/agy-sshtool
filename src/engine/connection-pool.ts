@@ -233,6 +233,10 @@ export function connectClient(
         );
         return;
       }
+      if (prompts.length === 0) {
+        finish([]);
+        return;
+      }
       if (config.password !== undefined && prompts.length > 0 && prompts.every((p) => /password/i.test(p.prompt))) {
         finish(prompts.map(() => config.password as string));
         return;
@@ -419,10 +423,55 @@ export async function connectChain(
       const nextHost = next !== undefined ? next.host : entry.host;
       const nextPort = next !== undefined ? next.port : entry.port;
       sock = await new Promise<ConnectConfig['sock']>((resolve, reject) => {
+        let settled = false;
+        const onHopClose = (): void => {
+          finishFail(new Error(`proxyJump hop '${spec}' closed while forwarding to ${nextHost}:${nextPort}`));
+        };
+        const onHopError = (err: Error): void => {
+          finishFail(
+            new Error(
+              `proxyJump hop '${spec}' errored while forwarding to ${nextHost}:${nextPort}: ${err.message}`,
+            ),
+          );
+        };
+        const cleanup = (): void => {
+          clearTimeout(timer);
+          hopClient.removeListener?.('close', onHopClose);
+          hopClient.removeListener?.('error', onHopError);
+        };
+        const finishFail = (err: Error): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        const timer = setTimeout(() => {
+          finishFail(
+            new Error(
+              `proxyJump hop '${spec}' timed out forwarding to ${nextHost}:${nextPort} after ${engine.opts.connectTimeoutMs} ms`,
+            ),
+          );
+        }, engine.opts.connectTimeoutMs);
+        timer.unref?.();
+        hopClient.once('close', onHopClose);
+        hopClient.once('error', onHopError);
+
         hopClient.forwardOut('127.0.0.1', 0, nextHost, nextPort, (error, stream) => {
+          if (settled) {
+            if (stream) {
+              try {
+                stream.destroy();
+              } catch {
+                /* closed */
+              }
+            }
+            return;
+          }
           if (error !== undefined) {
-            reject(new Error(`proxyJump hop '${spec}' could not forward to ${nextHost}:${nextPort}: ${error.message}`));
+            finishFail(new Error(`proxyJump hop '${spec}' could not forward to ${nextHost}:${nextPort}: ${error.message}`));
           } else {
+            settled = true;
+            cleanup();
             resolve(stream);
           }
         });
@@ -815,7 +864,7 @@ export async function execCommand(
             stream.stderr.on('data', (chunk: Buffer) =>
               appendOutput(stderr, chunk, engine.opts.maxOutputBytes, stderrDecoder),
             );
-            stream.on('close', (code: number | null) => {
+            stream.on('close', (code: number | null | undefined, signalName?: string) => {
               if (settled) return;
               settled = true;
               if (timer !== undefined) clearTimeout(timer);
@@ -825,17 +874,22 @@ export async function execCommand(
                 resolve(cancelledResult());
                 return;
               }
-              if (typeof code !== 'number' && !timedOut) {
+              const normalizedSignal =
+                typeof signalName === 'string' && signalName.trim() !== '' ? signalName.trim() : undefined;
+              if (typeof code !== 'number' && normalizedSignal === undefined && !timedOut) {
                 reject(new Error('ssh: connection lost mid-flight (channel closed without an exit status)'));
                 return;
               }
               resolve({
-                success: code === 0,
-                exitCode: code,
+                success: code === 0 && normalizedSignal === undefined,
+                exitCode: typeof code === 'number' ? code : null,
                 timedOut,
                 stdout: stdout.text,
                 stderr: stderr.text,
                 durationMs: Date.now() - started,
+                ...(normalizedSignal !== undefined
+                  ? { error: `remote process terminated by signal ${normalizedSignal}` }
+                  : {}),
               });
             });
             stream.on('error', (streamError: Error) => {

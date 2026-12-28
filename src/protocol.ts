@@ -245,6 +245,7 @@ export interface AuditEntry {
 }
 
 export interface TerminalAuthPrompt {
+  authSeq: number;
   name: string;
   instructions: string;
   prompts: Array<{ prompt: string; echo: boolean }>;

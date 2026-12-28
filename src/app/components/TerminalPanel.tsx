@@ -68,6 +68,9 @@ export const TerminalPanel: React.FC<Props> = ({
   const fontFamilyRef = useRef<string>(fontFamily);
   const themeRef = useRef<'light' | 'dark'>(theme);
   const lastSeqRef = useRef<number>(0);
+  const seenAuthSeqRef = useRef<number>(0);
+  const handledAuthSeqRef = useRef<number>(0);
+  const isFirstInitialSessionsRef = useRef<boolean>(true);
   const lastLaunchSeqRef = useRef<number>(0);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -83,30 +86,43 @@ export const TerminalPanel: React.FC<Props> = ({
   fontFamilyRef.current = fontFamily;
   themeRef.current = theme;
 
-  // Initialize KBI answers cleanly in an effect (never inside a setState updater)
+  // Initialize KBI answers cleanly in an effect (including multi-step KBI with same prompt count)
   useEffect(() => {
     if (authPrompt) {
       setAuthAnswers(authPrompt.prompt.prompts.map(() => ''));
     } else {
       setAuthAnswers([]);
     }
-  }, [authPrompt?.sessionId, authPrompt?.prompt.prompts.length]);
+  }, [authPrompt?.sessionId, authPrompt?.prompt.authSeq, authPrompt?.prompt.prompts.length]);
 
   useEffect(() => {
     if (!selectedAlias && hosts[0]) setSelectedAlias(hosts[0].alias);
   }, [hosts, selectedAlias]);
 
-  // Merge server-rehydrated live terminal sessions after panel reopen
+  // Sync authoritative server terminal sessions (rehydrate on reopen and prune closed/revoked tabs)
   useEffect(() => {
-    if (initialSessions.length === 0) return;
+    if (isFirstInitialSessionsRef.current) {
+      isFirstInitialSessionsRef.current = false;
+      return;
+    }
+    const serverIds = new Set(initialSessions.map((s) => s.sessionId));
     setSessions((prev) => {
-      const byId = new Map(prev.map((s) => [s.sessionId, s]));
-      for (const s of initialSessions) {
-        if (!byId.has(s.sessionId)) byId.set(s.sessionId, s);
-      }
-      return [...byId.values()];
+      const prevById = new Map(prev.map((s) => [s.sessionId, s]));
+      return initialSessions.map((s) => {
+        const existing = prevById.get(s.sessionId);
+        return existing ? { ...s, lastSeq: Math.max(existing.lastSeq, s.lastSeq) } : s;
+      });
     });
-    setActiveId((cur) => cur || initialSessions[0]?.sessionId || '');
+    setActiveId((cur) => {
+      if (cur && serverIds.has(cur)) return cur;
+      const next = initialSessions[0]?.sessionId ?? '';
+      if (!next) {
+        xtermRef.current?.reset();
+        setDims(null);
+      }
+      return next;
+    });
+    setAuthPrompt((cur) => (cur && serverIds.has(cur.sessionId) ? cur : null));
   }, [initialSessions]);
 
   const sendResize = useCallback((sessionId: string, cols: number, rows: number, force = false) => {
@@ -363,6 +379,8 @@ export const TerminalPanel: React.FC<Props> = ({
     let cancelled = false;
     let wasReady = false;
     lastSeqRef.current = 0;
+    seenAuthSeqRef.current = 0;
+    handledAuthSeqRef.current = 0;
 
     const applyPollResult = (res: TerminalPollResult) => {
       if (cancelled) return;
@@ -393,24 +411,35 @@ export const TerminalPanel: React.FC<Props> = ({
         ),
       );
       if (res.pendingAuth) {
-        setAuthPrompt((cur) => {
-          if (cur?.sessionId === res.sessionId) return cur;
-          return { sessionId: res.sessionId, prompt: res.pendingAuth! };
-        });
+        const seq = res.pendingAuth.authSeq ?? 0;
+        if (seq > seenAuthSeqRef.current) {
+          seenAuthSeqRef.current = seq;
+        }
+        if (seq > handledAuthSeqRef.current) {
+          setAuthPrompt((cur) => {
+            if (cur?.sessionId === res.sessionId && (cur.prompt.authSeq ?? 0) === seq) return cur;
+            return { sessionId: res.sessionId, prompt: res.pendingAuth! };
+          });
+        }
       } else {
         setAuthPrompt((cur) => (cur?.sessionId === res.sessionId ? null : cur));
       }
     };
 
     const runLoop = async () => {
-      const { cols, rows } = await waitForLayoutAndFit();
+      // Wait until the Terminal tab is visible and xterm is mounted before attaching,
+      // otherwise initial scrollback replay would be dropped when xtermRef.current is null.
+      while (!cancelled && (!isVisibleRef.current || !ensureTerm())) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
       if (cancelled) return;
 
+      const { cols, rows } = await waitForLayoutAndFit();
+      if (cancelled || !xtermRef.current) return;
+
       const term = xtermRef.current;
-      if (term) {
-        term.reset();
-        term.focus();
-      }
+      term.reset();
+      term.focus();
 
       lastSentSizeRef.current = { sessionId: activeId, cols, rows };
       const attached = await bridge.callTool<TerminalPollResult>('app_terminal', {
@@ -437,6 +466,7 @@ export const TerminalPanel: React.FC<Props> = ({
           op: 'poll',
           session_id: activeId,
           after_seq: lastSeqRef.current,
+          after_auth_seq: seenAuthSeqRef.current,
           wait_ms: 450,
         });
         if (cancelled) break;
@@ -462,7 +492,7 @@ export const TerminalPanel: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeId, fitNow, sendResize, waitForLayoutAndFit]);
+  }, [activeId, ensureTerm, fitNow, sendResize, waitForLayoutAndFit]);
 
   const handleCloseTab = async (sessionId: string) => {
     const res = await bridge.callTool<{ closed: boolean }>('app_terminal', {
@@ -490,22 +520,35 @@ export const TerminalPanel: React.FC<Props> = ({
 
   const handleSubmitAuth = async () => {
     if (!authPrompt) return;
+    const seq = authPrompt.prompt.authSeq ?? 0;
+    const sid = authPrompt.sessionId;
+    const answers = [...authAnswers];
+    if (sid === activeIdRef.current) {
+      handledAuthSeqRef.current = Math.max(handledAuthSeqRef.current, seq);
+      seenAuthSeqRef.current = Math.max(seenAuthSeqRef.current, seq);
+    }
+    setAuthPrompt(null);
     await bridge.callTool('app_terminal', {
       op: 'auth_response',
-      session_id: authPrompt.sessionId,
-      responses: authAnswers,
+      session_id: sid,
+      responses: answers,
     });
-    setAuthPrompt(null);
   };
 
   const handleCancelAuth = async () => {
     if (!authPrompt) return;
+    const seq = authPrompt.prompt.authSeq ?? 0;
+    const sid = authPrompt.sessionId;
+    if (sid === activeIdRef.current) {
+      handledAuthSeqRef.current = Math.max(handledAuthSeqRef.current, seq);
+      seenAuthSeqRef.current = Math.max(seenAuthSeqRef.current, seq);
+    }
+    setAuthPrompt(null);
     await bridge.callTool('app_terminal', {
       op: 'auth_response',
-      session_id: authPrompt.sessionId,
+      session_id: sid,
       responses: [],
     });
-    setAuthPrompt(null);
   };
 
   const handleAttachSnapshot = async () => {

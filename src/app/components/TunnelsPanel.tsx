@@ -37,8 +37,11 @@ export const TunnelsPanel: React.FC<Props> = ({
 
   useEffect(() => {
     if (initialAlias) setAlias(initialAlias);
-    else if (!alias && hosts[0]) setAlias(hosts[0].alias);
-  }, [hosts, alias, initialAlias]);
+  }, [initialAlias]);
+
+  useEffect(() => {
+    if (!alias && hosts[0]) setAlias(hosts[0].alias);
+  }, [hosts, alias]);
 
   const refreshTunnels = async () => {
     const res = await bridge.callTool<{ tunnels: TunnelInfo[] }>('app_tunnels', { op: 'list' });

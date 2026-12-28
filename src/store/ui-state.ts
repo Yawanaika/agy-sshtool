@@ -1,5 +1,6 @@
 /** Persistent MCP App UI state & runtime settings (`ui-state.json`, mode 0600), backed by agy-plugin-kit/state. */
 import * as path from 'node:path';
+import { redactText } from 'agy-plugin-kit/redact';
 import { JsonStateStore } from 'agy-plugin-kit/state';
 import type { UiState } from '../protocol.js';
 
@@ -56,7 +57,7 @@ export class UiStateStore {
   }
 
   pushRecentCommand(cmd: string): void {
-    const trimmed = cmd.trim();
+    const trimmed = redactText(cmd.trim());
     if (!trimmed) return;
     this.inner.update((cur) => ({
       ...cur,

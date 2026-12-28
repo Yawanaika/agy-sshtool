@@ -57,12 +57,12 @@ interface SpawnSpec {
 function spawnSpec(command: string): SpawnSpec {
   if (process.platform === 'win32') {
     return {
-      file: process.env['ComSpec'] ?? 'cmd.exe',
+      file: process.env['ComSpec'] || 'cmd.exe',
       args: ['/d', '/s', '/c', '"' + command + '"'],
       windowsVerbatimArguments: true,
     };
   }
-  return { file: process.env['SHELL'] ?? '/bin/sh', args: ['-c', command] };
+  return { file: process.env['SHELL'] || '/bin/sh', args: ['-c', command] };
 }
 
 export interface ProxyCommandProcess {
@@ -95,6 +95,29 @@ export function startProxyCommand(rawCommand: string, target: ProxyTarget): Prox
     escalateTimer = undefined;
   };
 
+  const killWindowsTree = (pid: number, force: boolean): void => {
+    try {
+      const tk = spawn('taskkill', ['/PID', String(pid), '/T', ...(force ? ['/F'] : [])], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      tk.on('error', () => {
+        try {
+          child.kill(force ? 'SIGKILL' : undefined);
+        } catch {
+          /* already gone */
+        }
+      });
+      tk.unref();
+    } catch {
+      try {
+        child.kill(force ? 'SIGKILL' : undefined);
+      } catch {
+        /* already gone */
+      }
+    }
+  };
+
   const kill = (): void => {
     if (killed || exited || child.exitCode !== null || child.signalCode !== null) return;
     killed = true;
@@ -102,6 +125,7 @@ export function startProxyCommand(rawCommand: string, target: ProxyTarget): Prox
     const group = process.platform !== 'win32' && pid !== undefined;
     try {
       if (group) process.kill(-pid, 'SIGTERM');
+      else if (process.platform === 'win32' && pid !== undefined) killWindowsTree(pid, false);
       else child.kill();
     } catch {
       /* already gone */
@@ -111,6 +135,7 @@ export function startProxyCommand(rawCommand: string, target: ProxyTarget): Prox
       if (exited || child.exitCode !== null || child.signalCode !== null) return;
       try {
         if (group) process.kill(-pid, 'SIGKILL');
+        else if (process.platform === 'win32' && pid !== undefined) killWindowsTree(pid, true);
         else child.kill('SIGKILL');
       } catch {
         /* already gone */

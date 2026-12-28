@@ -24,8 +24,18 @@ interface ParsedSystemKnownHost {
   marker?: string;
   patterns: string[];
   keyType: string;
-  fingerprint: string;
+  keyBase64: string;
+  fingerprint?: string;
 }
+
+interface CachedKnownHosts {
+  mtimeMs: number;
+  size: number;
+  entries: ParsedSystemKnownHost[];
+}
+
+const SYSTEM_KNOWN_HOSTS_CACHE_LIMIT = 16;
+const systemKnownHostsCache = new Map<string, CachedKnownHosts>();
 
 export interface HostKeyVerifyResult {
   ok: boolean;
@@ -97,14 +107,40 @@ function hostMatchesPatternList(patterns: string[], host: string, port: number):
   return matchedPositive;
 }
 
+function resolveEntryFingerprint(entry: ParsedSystemKnownHost): string | undefined {
+  if (entry.fingerprint !== undefined) return entry.fingerprint;
+  try {
+    const blob = Buffer.from(entry.keyBase64, 'base64');
+    if (blob.length < 16) return undefined;
+    entry.fingerprint = computeKeyFingerprint(blob);
+    return entry.fingerprint;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseSystemKnownHostsFile(filePath: string): ParsedSystemKnownHost[] {
-  if (!fs.existsSync(filePath)) return [];
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    systemKnownHostsCache.delete(filePath);
+    return [];
+  }
+  if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+    systemKnownHostsCache.delete(filePath);
+    return [];
+  }
+  const cached = systemKnownHostsCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.entries;
+  }
+
   let raw: string;
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return [];
     raw = fs.readFileSync(filePath, 'utf8');
   } catch {
+    systemKnownHostsCache.delete(filePath);
     return [];
   }
 
@@ -123,19 +159,19 @@ function parseSystemKnownHostsFile(filePath: string): ParsedSystemKnownHost[] {
     const keyType = parts[idx + 1];
     const keyBase64 = parts[idx + 2];
     if (!hostField || !keyType || !keyBase64) continue;
-    try {
-      const blob = Buffer.from(keyBase64, 'base64');
-      if (blob.length < 16) continue;
-      out.push({
-        ...(marker ? { marker } : {}),
-        patterns: hostField.split(',').map((p) => p.trim()).filter(Boolean),
-        keyType,
-        fingerprint: computeKeyFingerprint(blob),
-      });
-    } catch {
-      // skip malformed line
-    }
+    out.push({
+      ...(marker ? { marker } : {}),
+      patterns: hostField.split(',').map((p) => p.trim()).filter(Boolean),
+      keyType,
+      keyBase64,
+    });
   }
+
+  if (systemKnownHostsCache.size >= SYSTEM_KNOWN_HOSTS_CACHE_LIMIT && !systemKnownHostsCache.has(filePath)) {
+    const oldest = systemKnownHostsCache.keys().next().value;
+    if (oldest !== undefined) systemKnownHostsCache.delete(oldest);
+  }
+  systemKnownHostsCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, entries: out });
   return out;
 }
 
@@ -231,12 +267,16 @@ export class KnownHostsStore {
 
     const hostPort = canonicalHostPort(host, port);
 
-    // 1. Check ~/.ssh/known_hosts
+    // 1. Check ~/.ssh/known_hosts (compute SHA-256 only for host-matching entries)
     const systemEntries =
       this.systemKnownHostsPath !== null
-        ? parseSystemKnownHostsFile(this.systemKnownHostsPath).filter((e) =>
-            hostMatchesPatternList(e.patterns, host, port),
-          )
+        ? parseSystemKnownHostsFile(this.systemKnownHostsPath)
+            .filter((e) => hostMatchesPatternList(e.patterns, host, port))
+            .map((e) => {
+              const fp = resolveEntryFingerprint(e);
+              return fp !== undefined ? { marker: e.marker, keyType: e.keyType, fingerprint: fp } : null;
+            })
+            .filter((e): e is { marker: string | undefined; keyType: string; fingerprint: string } => e !== null)
         : [];
 
     const revokedMatch = systemEntries.find((e) => e.marker === '@revoked' && e.fingerprint === fingerprint);

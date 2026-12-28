@@ -42,7 +42,7 @@ import {
   type SshQueryActionArgs,
 } from '../manager.js';
 import type { HostPayload, SshKeyPayload, UiState } from '../protocol.js';
-import { normalizeProjectKey, SshToolStore } from '../store/index.js';
+import { GLOBAL_PROJECT_KEY, SshToolStore } from '../store/index.js';
 
 export const APP_RESOURCE_URI = 'ui://agy-sshtool/app.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -54,9 +54,9 @@ const PKG_VERSION = (() => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8')) as {
       version?: string;
     };
-    return pkg.version ?? '1.1.0';
+    return pkg.version ?? '1.2.1';
   } catch {
-    return '1.1.0';
+    return '1.2.1';
   }
 })();
 
@@ -151,6 +151,7 @@ const AppTerminalArgsSchema = z.object({
   rows: z.number().optional(),
   data: z.string().optional(),
   after_seq: z.number().optional(),
+  after_auth_seq: z.number().int().min(0).optional(),
   wait_ms: z.number().optional(),
   responses: z.array(z.string()).optional(),
 });
@@ -474,6 +475,7 @@ Actions:
         rows: { type: 'number' },
         data: { type: 'string' },
         after_seq: { type: 'number' },
+        after_auth_seq: { type: 'number' },
         wait_ms: { type: 'number' },
         responses: { type: 'array', items: { type: 'string' } },
       },
@@ -623,12 +625,13 @@ function errApp(err: unknown) {
   };
 }
 
-function buildFullPanelState(service: SshToolService, roots: string[], initial?: Record<string, unknown>) {
+function buildFullPanelState(
+  service: SshToolService,
+  roots: string[],
+  activeProject: string,
+  initial?: Record<string, unknown>,
+) {
   const uiState = service.store.uiState.get();
-  const activeProject =
-    typeof initial?.['project_path'] === 'string' && initial['project_path'].trim() !== ''
-      ? normalizeProjectKey(initial['project_path'])
-      : roots[0] ?? uiState.activeProject;
   const hosts = service.store.hosts.list().map((h) => ({
     ...service.store.hosts.panelSummarize(h),
     effectiveGrant: service.effectiveGrant(activeProject, h.alias),
@@ -636,7 +639,7 @@ function buildFullPanelState(service: SshToolService, roots: string[], initial?:
   return {
     hosts,
     keys: service.store.hosts.listKeys(),
-    tunnels: service.listTunnels(activeProject),
+    tunnels: service.listTunnels(activeProject, { includeAllForConsole: true }),
     terminals: service.engine.terminals.list(),
     grants: service.store.grants.getConfig(),
     uiState,
@@ -664,6 +667,7 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
     const projectKey = resolveModelProjectPath(requested, roots, {
       envProject: process.env['AGY_SSHTOOL_PROJECT'],
       fallbackActive: ui.activeProject,
+      trustRequestedWhenNoRoots: false,
     });
     return { roots, projectKey };
   };
@@ -727,8 +731,8 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
 
       if (name === 'open_ssh_console') {
         const parsed = parseArgs(OpenConsoleArgsSchema, rawArgs, 'open_ssh_console');
-        const roots = await rootsResolver.getRoots();
-        const state = buildFullPanelState(service, roots, parsed as Record<string, unknown>);
+        const { roots, projectKey } = await resolveActiveProject(parsed.project_path);
+        const state = buildFullPanelState(service, roots, projectKey, parsed as Record<string, unknown>);
         return {
           content: [
             {
@@ -743,12 +747,12 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
       // --- App-only tool handlers ---
       if (name === 'app_state') {
         const parsed = parseArgs(AppStateArgsSchema, rawArgs, 'app_state');
-        const roots = await rootsResolver.getRoots();
         if (parsed.op === 'patch' && parsed.patch) {
           const updated = service.store.uiState.patch(parsed.patch as Partial<UiState>);
           service.engine.setConnectTimeout(updated.connectTimeoutMs);
         }
-        return okApp(buildFullPanelState(service, roots));
+        const { roots, projectKey } = await resolveActiveProject();
+        return okApp(buildFullPanelState(service, roots, projectKey));
       }
 
       if (name === 'app_hosts') {
@@ -781,7 +785,7 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             alias,
             (parsed.payload ?? {}) as unknown as HostPayload,
           );
-          if (connectionChanged) service.engine.dropAlias(alias);
+          if (connectionChanged) service.dropAliasAndDependents(alias);
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
@@ -795,7 +799,7 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
         }
         if (parsed.op === 'delete') {
           const alias = parsed.alias ?? '';
-          service.engine.dropAlias(alias);
+          service.dropAliasAndDependents(alias);
           const deleted = service.store.hosts.delete(alias);
           service.store.audit.record({
             actor: 'console',
@@ -813,14 +817,19 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
           return okApp({ alias, result });
         }
         if (parsed.op === 'test_many') {
-          const aliases = parsed.aliases ?? [];
+          const aliases = [...new Set(parsed.aliases ?? [])];
           const results: Record<string, unknown> = {};
+          const queue = [...aliases];
+          const workers = Math.min(8, queue.length);
           await Promise.all(
-            aliases.map(async (a) => {
-              try {
-                results[a] = await service.testHost(a, activeProject, 'console');
-              } catch (err) {
-                results[a] = { ok: false, error: err instanceof Error ? err.message : String(err) };
+            Array.from({ length: workers }, async () => {
+              while (queue.length > 0) {
+                const a = queue.shift()!;
+                try {
+                  results[a] = await service.testHost(a, activeProject, 'console');
+                } catch (err) {
+                  results[a] = { ok: false, error: err instanceof Error ? err.message : String(err) };
+                }
               }
             }),
           );
@@ -935,33 +944,46 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
 
       if (name === 'app_terminal') {
         const parsed = parseArgs(AppTerminalArgsSchema, rawArgs, 'app_terminal');
+        const fallbackProject = service.store.uiState.get().activeProject;
 
-        // Hot-path optimization: NEVER invoke roots/list on keystrokes (write) or 450ms polls!
+        // Hot-path optimization: NEVER invoke roots/list on keystrokes (write) or 450ms polls;
+        // still synchronously re-verify grants using the session's recorded projectKey.
         if (parsed.op === 'list') return okApp({ sessions: service.engine.terminals.list() });
         if (parsed.op === 'attach') {
-          const res = service.engine.terminals.attach(parsed.session_id ?? '', parsed.cols, parsed.rows);
+          const sid = parsed.session_id ?? '';
+          service.assertTerminalGrant(sid, 'rw', fallbackProject);
+          const res = service.engine.terminals.attach(sid, parsed.cols, parsed.rows);
           if (!res) throw new SshToolError('NOT_FOUND', 'Terminal session expired or closed');
           return okApp(res);
         }
         if (parsed.op === 'write') {
-          const ok = service.engine.terminals.write(parsed.session_id ?? '', parsed.data ?? '');
+          const sid = parsed.session_id ?? '';
+          service.assertTerminalGrant(sid, 'rw', fallbackProject);
+          const ok = service.engine.terminals.write(sid, parsed.data ?? '');
           return okApp({ written: ok });
         }
         if (parsed.op === 'poll') {
+          const sid = parsed.session_id ?? '';
+          service.assertTerminalGrant(sid, 'rw', fallbackProject);
           const res = await service.engine.terminals.poll(
-            parsed.session_id ?? '',
+            sid,
             parsed.after_seq ?? 0,
             parsed.wait_ms ?? 400,
+            parsed.after_auth_seq,
           );
           if (!res) throw new SshToolError('NOT_FOUND', 'Terminal session expired or closed');
           return okApp(res);
         }
         if (parsed.op === 'resize') {
-          const ok = service.engine.terminals.resize(parsed.session_id ?? '', parsed.cols ?? 100, parsed.rows ?? 28);
+          const sid = parsed.session_id ?? '';
+          service.assertTerminalGrant(sid, 'rw', fallbackProject);
+          const ok = service.engine.terminals.resize(sid, parsed.cols ?? 100, parsed.rows ?? 28);
           return okApp({ resized: ok });
         }
         if (parsed.op === 'auth_response') {
-          const ok = service.engine.terminals.submitAuth(parsed.session_id ?? '', parsed.responses ?? []);
+          const sid = parsed.session_id ?? '';
+          service.assertTerminalGrant(sid, 'rw', fallbackProject);
+          const ok = service.engine.terminals.submitAuth(sid, parsed.responses ?? []);
           return okApp({ submitted: ok });
         }
         if (parsed.op === 'snapshot') {
@@ -1048,7 +1070,9 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
       if (name === 'app_tunnels') {
         const parsed = parseArgs(AppTunnelsArgsSchema, rawArgs, 'app_tunnels');
         const { projectKey: activeProject } = await resolveActiveProject();
-        if (parsed.op === 'list') return okApp({ tunnels: service.listTunnels(activeProject) });
+        if (parsed.op === 'list') {
+          return okApp({ tunnels: service.listTunnels(activeProject, { includeAllForConsole: true }) });
+        }
         if (parsed.op === 'start') {
           if (!parsed.alias || parsed.remote_port === undefined) {
             throw new SshToolError('INVALID_ARGS', 'app_tunnels start requires alias and remote_port');
@@ -1115,6 +1139,7 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
         const { projectKey: activeProject } = await resolveActiveProject();
         if (parsed.op === 'set_global_default') {
           const grants = service.store.grants.setGlobalDefault(parsed.level);
+          const revoked = service.enforceGrantRevocations(activeProject, GLOBAL_PROJECT_KEY);
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
@@ -1122,11 +1147,15 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             command: parsed.level,
             dangerLevel: parsed.level === 'rw' ? 'warning' : 'none',
             outcome: 'ok',
+            ...(revoked.stoppedTunnels > 0 || revoked.closedTerminals > 0
+              ? { detail: `revoked ${revoked.stoppedTunnels} tunnel(s), ${revoked.closedTerminals} terminal(s)` }
+              : {}),
           });
-          return okApp({ grants });
+          return okApp({ grants, revoked });
         }
         if (parsed.op === 'set_grant') {
           const grants = service.store.grants.setGrant(parsed.project_key, parsed.target, parsed.level);
+          const revoked = service.enforceGrantRevocations(activeProject, parsed.project_key);
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
@@ -1135,11 +1164,15 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             command: `${parsed.project_key} -> ${parsed.target} = ${parsed.level}`,
             dangerLevel: parsed.level === 'rw' ? 'warning' : 'none',
             outcome: 'ok',
+            ...(revoked.stoppedTunnels > 0 || revoked.closedTerminals > 0
+              ? { detail: `revoked ${revoked.stoppedTunnels} tunnel(s), ${revoked.closedTerminals} terminal(s)` }
+              : {}),
           });
-          return okApp({ grants });
+          return okApp({ grants, revoked });
         }
         if (parsed.op === 'remove_grant') {
           const grants = service.store.grants.removeGrant(parsed.project_key, parsed.target);
+          const revoked = service.enforceGrantRevocations(activeProject, parsed.project_key);
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
@@ -1148,8 +1181,11 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             command: `${parsed.project_key} -> ${parsed.target}`,
             dangerLevel: 'none',
             outcome: 'ok',
+            ...(revoked.stoppedTunnels > 0 || revoked.closedTerminals > 0
+              ? { detail: `revoked ${revoked.stoppedTunnels} tunnel(s), ${revoked.closedTerminals} terminal(s)` }
+              : {}),
           });
-          return okApp({ grants });
+          return okApp({ grants, revoked });
         }
       }
 
