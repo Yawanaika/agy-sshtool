@@ -1,6 +1,6 @@
 {
   "name": "agy-sshtool",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Native SSH & SFTP MCP server + interactive xterm.js MCP App console for Google Antigravity (AGY): persistent ssh2 connection pool, ProxyJump, visual SFTP browser/transfer, local port-forward tunnels, cluster execution, managed keys, ~/.ssh/config import, danger confirmation, and audit log.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -73,7 +73,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
-    "agy-plugin-kit": "^1.2.2",
+    "agy-plugin-kit": "^1.2.3",
     "ssh2": "^1.17.0",
     "zod": "^4.6.7"
   },

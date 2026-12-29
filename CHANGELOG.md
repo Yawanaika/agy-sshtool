@@ -4,6 +4,12 @@ All notable changes to `agy-sshtool` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-29
+
+### Changed
+- **Shared Core (`agy-plugin-kit` ^1.2.3)**: Upgraded `agy-plugin-kit` dependency to `^1.2.3`.
+- **Release Workflow & Changelog**: Updated `.github/workflows/release.yml` to automatically extract the matching version section from `CHANGELOG.md` (with automatic compare link and `--generate-notes` fallback) when publishing GitHub Releases, and aligned historical `1.0.x` changelog dates with git tags.
+
 ## [1.2.1] - 2026-12-28
 
 ### Security
@@ -65,18 +71,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### CI/CD
 - Added cross-platform GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) and tag-triggered npm/GitHub release workflow.
 
-## [1.0.4] - 2026-04-12
+## [1.0.4] - 2026-12-12
 - Added complete MCP tool annotations across all model and app-only tools.
 - Added full end-to-end tool test coverage and patched transitive dependency CVEs.
 
-## [1.0.3] - 2026-04-10
+## [1.0.3] - 2026-12-09
 - Synchronized npm metadata, keywords, and bilingual README showcase with sanitized screenshots.
 
-## [1.0.2] - 2026-04-08
+## [1.0.2] - 2026-12-09
 - Fixed PTY resize synchronization across connecting state and hidden `FitAddon` layout metrics.
 
-## [1.0.1] - 2026-04-07
+## [1.0.1] - 2026-12-08
 - Replaced native browser `confirm`/`prompt` dialogs with in-app modals for sandboxed MCP App iframes.
 
-## [1.0.0] - 2026-04-06
+## [1.0.0] - 2026-12-08
 - Initial release of `agy-sshtool` native Antigravity SSH & SFTP MCP plugin and SEP-1865 MCP App console.
