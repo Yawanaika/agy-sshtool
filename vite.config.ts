@@ -9,6 +9,9 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 
 export default defineConfig({
   root: path.resolve(__dirname, 'src/app'),
   plugins: [react(), viteSingleFile()],
+  resolve: {
+    dedupe: ['@modelcontextprotocol/ext-apps', '@modelcontextprotocol/sdk', 'zod'],
+  },
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },

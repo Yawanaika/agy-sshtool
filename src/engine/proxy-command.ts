@@ -80,6 +80,11 @@ export function startProxyCommand(rawCommand: string, target: ProxyTarget): Prox
     ...(process.platform === 'win32' ? {} : { detached: true }),
   });
 
+  // Prevent unhandled EPIPE 'error' events if the proxy exits before stdin writes complete
+  child.stdin?.on('error', () => {
+    /* handled in write/final & exit */
+  });
+
   let stderr = '';
   child.stderr?.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR);

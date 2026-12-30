@@ -165,9 +165,10 @@ describe('agy-sshtool v1.1.0 security hardening, engine & contract suite', () =>
     store.grants.setGrant('/workspace', 'prod-1', 'rw');
     store.grants.setGrant('/workspace/sub', '*', 'deny');
 
-    // Per-host ancestor rule beats wildcard on child; deeper wildcard beats shallower wildcard
-    expect(service.effectiveGrant('/workspace/sub/deep', 'prod-1')).toBe('rw');
+    // Deeper child wildcard '*: deny' overrides shallower ancestor explicit 'rw' (prevents lockdown bypass)
+    expect(service.effectiveGrant('/workspace/sub/deep', 'prod-1')).toBe('none');
     expect(service.effectiveGrant('/workspace/sub/deep', 'dev-1')).toBe('none');
+    expect(service.effectiveGrant('/workspace/other', 'prod-1')).toBe('rw');
     expect(service.effectiveGrant('/workspace/other', 'dev-1')).toBe('ro');
     // Unrelated workspace still denies prod-1
     expect(service.effectiveGrant('/other-repo', 'prod-1')).toBe('none');

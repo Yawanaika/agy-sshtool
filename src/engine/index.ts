@@ -41,6 +41,7 @@ import { McpTerminalRegistry } from './terminal-sessions.js';
 import { listTunnels, startTunnel, stopAllTunnels, stopTunnel, type TunnelRecord } from './tunnel.js';
 
 export type { EngineOptions, KeyboardInteractiveHandler, PoolRecord, ResolvedEngineOptions } from './connection-pool.js';
+export { resolveJumpChain } from './connection-pool.js';
 export type { ShellSession } from './pty.js';
 export type { TunnelRecord } from './tunnel.js';
 export type { LocalUploadGuard, LsDetailedResult } from './sftp.js';
@@ -187,9 +188,27 @@ export class SshEngine {
     const started = Date.now();
     try {
       const result = await this.exec(alias, 'echo ok', Math.min(this.opts.connectTimeoutMs, 15_000));
-      return result.success
-        ? { ok: true, latencyMs: result.durationMs }
-        : { ok: false, latencyMs: result.durationMs, error: result.error ?? `remote exit code ${result.exitCode}` };
+      if (!result.success) {
+        return {
+          ok: false,
+          latencyMs: result.durationMs,
+          error: result.error ?? `remote exit code ${result.exitCode}`,
+        };
+      }
+      const entry = this.store.find(alias);
+      const pooledKey = this.pool.get(alias)?.hostKey;
+      const storedKey =
+        pooledKey === undefined && entry && entry.hostKeyPolicy !== 'off'
+          ? this.knownHosts.get(entry.host, entry.port)
+          : undefined;
+      const hostKeyType = pooledKey?.keyType ?? storedKey?.keyType;
+      const hostKeyFingerprint = pooledKey?.fingerprint ?? storedKey?.fingerprint;
+      return {
+        ok: true,
+        latencyMs: result.durationMs,
+        ...(hostKeyType ? { hostKeyType } : {}),
+        ...(hostKeyFingerprint ? { hostKeyFingerprint } : {}),
+      };
     } catch (error) {
       return {
         ok: false,

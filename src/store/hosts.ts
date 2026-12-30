@@ -22,7 +22,7 @@ import type {
   SshKeySummary,
   SshPanelHostSummary,
 } from '../protocol.js';
-import { readJson, writeJsonAtomic } from './io.js';
+import { expandHome, readJson, writeJsonAtomic } from './io.js';
 import { readSshConfigBlocks } from './ssh-config.js';
 import {
   decryptExportBundle,
@@ -118,13 +118,7 @@ interface StoreFile {
   keys?: PersistedKeyEntry[];
 }
 
-export function expandHome(filePath: string): string {
-  if (filePath === '~') return homedir();
-  if (filePath.startsWith('~/') || filePath.startsWith('~\\')) {
-    return path.join(homedir(), filePath.slice(2));
-  }
-  return filePath;
-}
+export { expandHome };
 
 export function normalizeAgentPath(value?: string): string | undefined {
   if (typeof value !== 'string') return undefined;

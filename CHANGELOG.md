@@ -4,6 +4,18 @@ All notable changes to `agy-sshtool` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-30
+
+### Security
+- **Read-Only & Shell Command Guard Hardening**: Blocked ANSI-C `$'...'` quoting in read-only mode, made redirection/segment/token scanners `$'...'`-aware, and expanded ANSI-C danger detection (`\'`, `\U........`); restricted leading env assignments to a strict safe allowlist (`LANG`/`LC_*`/`TZ`/`TERM`/`NO_COLOR`/`CLICOLOR`/`COLUMNS`/`LINES`); fixed positional/flag bypasses in `command`, `pip`/`pip3`/`npm`, `apt`/`apt-cache`, `dpkg`, and `rpm`; hardened `sed` (`[...]` bracket tracking + fail-closed unterminated delimiters) and `awk`/`gawk`/`mawk` (blocked `-W`/`-o`/`-p`/`-D`/unknown flags and fixed postfix `++`/`--` regex desync); removed boolean flags (`--warnings-as-errors`, `--marked`, `--legend`) from value-flag sets and tightened `WRITE_PATTERNS`; added dedicated read-only validators for `ip`, `sysctl`, `openssl` (`-provider` etc.), `hostname`, `date`, `less`, `ack`, `docker compose config`, and `crontab`; looped multi-quote token deobfuscation and added `curl --json` to `DANGER_PATTERNS`.
+- **Grant Revocation, SFTP & Audit Hardening**: Enforced `enforceGrantRevocations` on `app_hosts(op="update")` (e.g., when re-tagging a host to `prod`); enforced `assertTerminalGrant` on `app_terminal(op="snapshot")`; required regular files (`stat.isFile()`) on single-file SFTP `upload()` with best-effort partial cleanup on failure; expanded critical remote upload confirmation paths (`/etc/cron.d/`, `/etc/systemd/system/`, `/etc/ld.so.preload`, `/etc/pam.d/`, `/etc/profile.d/`, `authorized_keys2`); passed configured host `password`/`passphrase` as `extraSecrets` into audit records.
+
+### Fixed & Changed
+- **Shared Core (`agy-plugin-kit` ^1.2.5)**: Upgraded `agy-plugin-kit` to `^1.2.5` (including deepest-child grant precedence where child `'*': 'deny'` overrides shallower ancestor `'rw'`) and adopted shared MCP helpers (`APP_MIME_TYPE`, `APP_ONLY_META`, `PluginError`, `readPackageVersion`, `createAppOk`, `createAppErr`, `truncateUtf8`).
+- **SSH Engine, Pool & Config**: Registered `child.stdin.on('error')` in `startProxyCommand` to prevent uncaught `EPIPE` MCP server crashes; prevented `withClient` pre-channel failures from tearing down pinned/shared pooled clients; prioritized known host-key algorithms from `KnownHostsStore` in `buildConnectConfig` to avoid false MITM mismatches against `~/.ssh/known_hosts`; flattened transitive `ProxyJump` hop chains with cycle detection; fixed `~/.ssh/config` reused `Include` tracking and conditional `Host *` scoping; bracketed IPv6 in `KnownHostsStore` with backward-compatible lookup; replaced `Array.shift()` with a head-index ring buffer in `McpTerminalRegistry`.
+- **MCP App UI & Performance**: Avoided double-serializing large `app_sftp(download_base64)` and `app_cluster` payloads in `content[0].text` and capped cluster output; surfaced poll/write errors and truncation notices in `TerminalPanel`; fixed `detectInitialTheme` light-mode detection in `App.tsx`; bounded `ClusterPanel` chat context attachment; added monotonic request sequencing in `AuditPanel`; added `resolve.dedupe` in `vite.config.ts` and updated `SKILL.md` / tool descriptions.
+- **Tests**: Added `tests/audit-fixes-regression.spec.ts` (44 tests total).
+
 ## [1.2.2] - 2026-12-29
 
 ### Changed

@@ -48,12 +48,12 @@ function detectInitialTheme(): 'light' | 'dark' {
     if (document.documentElement.dataset.theme === 'dark' || document.documentElement.classList.contains('dark')) {
       return 'dark';
     }
-    if (document.documentElement.dataset.theme === 'light') {
+    if (document.documentElement.dataset.theme === 'light' || document.documentElement.classList.contains('light')) {
       return 'light';
     }
   }
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
-    return 'dark';
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
   return 'dark';
 }

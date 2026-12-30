@@ -37,7 +37,8 @@ interface HostedMcpTerminal {
   rows: number;
   shell?: ShellSession;
   decoder: StringDecoder;
-  chunks: ChunkRecord[];
+  chunks: Array<ChunkRecord | undefined>;
+  chunkHead: number;
   bufferBytes: number;
   lastSeq: number;
   truncatedBeforeSeq: number;
@@ -131,6 +132,7 @@ export class McpTerminalRegistry {
       rows: safeRows,
       decoder: new StringDecoder('utf8'),
       chunks: [],
+      chunkHead: 0,
       bufferBytes: 0,
       lastSeq: 0,
       truncatedBeforeSeq: 0,
@@ -268,7 +270,12 @@ export class McpTerminalRegistry {
   getScrollbackText(sessionId: string, maxChars = 16_000): string {
     const session = this.sessions.get(sessionId);
     if (!session) return '';
-    const raw = session.chunks.map((c) => c.data).join('');
+    const parts: string[] = [];
+    for (let i = session.chunkHead; i < session.chunks.length; i += 1) {
+      const c = session.chunks[i];
+      if (c) parts.push(c.data);
+    }
+    const raw = parts.join('');
     // Strip ANSI CSI and OSC escape sequences (non-greedy across ST-terminated OSC sequences)
     const plain = raw.replace(
       /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\](?:[^\x07\x1B]|\x1B(?!\\))*(?:\x07|\x1B\\)/g,
@@ -286,9 +293,13 @@ export class McpTerminalRegistry {
   }
 
   private buildPollResult(session: HostedMcpTerminal, afterSeq: number): TerminalPollResult {
-    const chunks = session.chunks
-      .filter((c) => c.seq > afterSeq)
-      .map((c) => ({ seq: c.seq, data: c.data }));
+    const chunks: Array<{ seq: number; data: string }> = [];
+    for (let i = session.chunkHead; i < session.chunks.length; i += 1) {
+      const c = session.chunks[i];
+      if (c && c.seq > afterSeq) {
+        chunks.push({ seq: c.seq, data: c.data });
+      }
+    }
     return {
       sessionId: session.id,
       alias: session.alias,
@@ -307,10 +318,16 @@ export class McpTerminalRegistry {
     session.lastSeq += 1;
     session.chunks.push({ seq: session.lastSeq, data, bytes });
     session.bufferBytes += bytes;
-    while (session.bufferBytes > this.maxBufferBytes && session.chunks.length > 1) {
-      const removed = session.chunks.shift()!;
+    while (session.bufferBytes > this.maxBufferBytes && session.chunks.length - session.chunkHead > 1) {
+      const removed = session.chunks[session.chunkHead]!;
+      session.chunks[session.chunkHead] = undefined;
+      session.chunkHead += 1;
       session.bufferBytes -= removed.bytes;
       session.truncatedBeforeSeq = removed.seq;
+    }
+    if (session.chunkHead >= 64 && session.chunkHead * 2 >= session.chunks.length) {
+      session.chunks = session.chunks.slice(session.chunkHead);
+      session.chunkHead = 0;
     }
     this.touchIdle(session);
     this.notifyWaiters(session);

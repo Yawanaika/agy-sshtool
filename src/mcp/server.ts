@@ -12,7 +12,6 @@
  *  - UI Resource:
  *      `ui://agy-sshtool/app.html` (`text/html;profile=mcp-app`)
  */
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -25,12 +24,18 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  APP_MIME_TYPE,
+  APP_ONLY_META,
+  createAppErr,
   createAppHtmlReader,
+  createAppOk,
   createRootsResolver,
   isDirectEntrypoint,
   parseCliFlag,
+  readPackageVersion,
   resolveModelProjectPath,
   setupGracefulShutdown,
+  truncateUtf8,
 } from 'agy-plugin-kit/mcp';
 import { z } from 'zod';
 import {
@@ -41,24 +46,19 @@ import {
   type SshExecuteActionArgs,
   type SshQueryActionArgs,
 } from '../manager.js';
-import type { HostPayload, SshKeyPayload, UiState } from '../protocol.js';
+import type { ClusterResult, ExecResult, HostPayload, SshKeyPayload, UiState } from '../protocol.js';
 import { GLOBAL_PROJECT_KEY, SshToolStore } from '../store/index.js';
 
 export const APP_RESOURCE_URI = 'ui://agy-sshtool/app.html';
-export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+export { APP_MIME_TYPE };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_APP_HTML_PATH = path.resolve(__dirname, '../app/index.html');
-const PKG_VERSION = (() => {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8')) as {
-      version?: string;
-    };
-    return pkg.version ?? '1.2.1';
-  } catch {
-    return '1.2.1';
-  }
-})();
+const PKG_VERSION = readPackageVersion(import.meta.url, '../../package.json', '1.2.2');
+
+const CONSOLE_EXEC_MAX_BYTES = 256 * 1024;
+const CONSOLE_CLUSTER_HOST_MAX_BYTES = 64 * 1024;
+const CONSOLE_CLUSTER_TOTAL_MAX_BYTES = 512 * 1024;
 
 const readAppHtml = createAppHtmlReader(DEFAULT_APP_HTML_PATH, 'AGY_SSHTOOL_APP_HTML', 'AGY SSH Tool');
 
@@ -223,7 +223,7 @@ function parseArgs<T>(schema: z.ZodType<T>, raw: unknown, toolName: string): T {
   return parsed.data;
 }
 
-const APP_ONLY_META = { ui: { visibility: ['app'] } };
+const APP_TOOL_META = APP_ONLY_META as unknown as Tool['_meta'];
 
 const TOOLS: Tool[] = [
   {
@@ -238,7 +238,7 @@ Security Model:
 Actions:
 - list_hosts: list configured SSH hosts with effective grant (query?).
 - ls: list entries in a remote directory via SFTP (alias, remote_path?, capped at 300 entries).
-- test: verify SSH connectivity and measure latency (alias).
+- test: verify SSH connectivity, host key fingerprint (when host key verification is enabled), and measure latency (alias).
 - tunnel_list: list active 127.0.0.1 port-forward tunnels authorized for this project.
 - exec_readonly: run a read-only inspection command on one host (alias, command, timeout_ms?).
 - cluster_readonly: run a read-only inspection command concurrently across hosts (command, aliases?/environment?/tags?, timeout_ms?, max_workers?).`,
@@ -280,14 +280,14 @@ Actions:
 
 Security & Authorization Model:
 - Requires 'rw' grant for write commands, uploads, and tunnels (new installs default to 'ro'; 'prod' hosts default to 'none' until explicitly granted in Grants tab).
-- Destructive shell commands (rm -rf, split rm -r -f, mkfs, dd of=/dev/, shutdown/reboot, firewall flush, inline python/perl/node/sh -c, eval, find -delete, rsync --delete, curl -d/-F/-T, etc.) return NEEDS_CONFIRMATION with a one-time SHA-256 challengeId (5-min TTL). NEVER retry without explicit user approval!
+- Destructive shell commands (rm -rf, split rm -r -f, mkfs, dd of=/dev/, shutdown/reboot, firewall flush, inline python/perl/node/sh -c, eval, find -delete, rsync --delete, curl -d/-F/-T/--json, etc.) and uploads targeting critical remote system/auth paths (/etc/sudoers, /etc/sudoers.d/, /etc/ssh/sshd_config, /etc/ssh/sshd_config.d/, /etc/crontab, /etc/cron.d/, /etc/systemd/system/, /etc/ld.so.preload, /etc/pam.d/, /etc/profile.d/, /etc/passwd, /etc/shadow, */.ssh/authorized_keys, */.ssh/authorized_keys2) return NEEDS_CONFIRMATION with a one-time SHA-256 challengeId (5-min TTL). NEVER retry without explicit user approval!
 - Agent SFTP upload/download blocks sensitive local credential and system paths (~/.ssh, ~/.aws, ~/.gnupg, plugin dataDir, ~/.zshrc, /etc, etc.).
 - Operates exclusively on configured REMOTE SSH hosts, never local shells.
 
 Actions:
 - exec: run a shell command on one remote host (alias, command, timeout_ms?, challenge_id?).
 - cluster: run one command concurrently across multiple hosts (command, aliases?/environment?/tags?, timeout_ms?, max_workers?, challenge_id?).
-- upload: upload local file or directory to an absolute remote path (alias, local_path, remote_path, recursive?).
+- upload: upload local file or directory to an absolute remote path (alias, local_path, remote_path, recursive?, challenge_id?). Critical remote paths require NEEDS_CONFIRMATION approval.
 - download: download a remote file from an absolute remote path to a local path (alias, remote_path, local_path).
 - tunnel: manage local 127.0.0.1 port-forward tunnels (tunnel_action: start|list|stop, alias?, remote_port?, remote_host?, local_port?, tunnel_id?).`,
     annotations: {
@@ -385,7 +385,7 @@ Actions:
       },
       required: ['op'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_hosts',
@@ -428,7 +428,7 @@ Actions:
       },
       required: ['op'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_keys',
@@ -450,7 +450,7 @@ Actions:
       },
       required: ['op'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_terminal',
@@ -481,7 +481,7 @@ Actions:
       },
       required: ['op'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_sftp',
@@ -509,7 +509,7 @@ Actions:
       },
       required: ['op', 'alias'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_tunnels',
@@ -533,7 +533,7 @@ Actions:
       },
       required: ['op'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_cluster',
@@ -561,7 +561,7 @@ Actions:
       },
       required: ['op', 'command'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
   {
     name: 'app_grants',
@@ -588,41 +588,85 @@ Actions:
       },
       required: ['op'],
     },
-    _meta: APP_ONLY_META,
+    _meta: APP_TOOL_META,
   },
 ];
 
 function okApp(data: unknown) {
-  const payload = { ok: true, data };
+  return createAppOk(data);
+}
+
+/**
+ * Avoid double-serializing large binary/cluster payloads into `content[0].text`;
+ * `AgyAppBridge.callTool` consumes `structuredContent` directly while `text` stays compact.
+ */
+function okAppSummary(data: unknown, summary: Record<string, unknown>) {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
-    structuredContent: payload,
+    content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, summary }) }],
+    structuredContent: { ok: true, data },
   };
+}
+
+function capExecResultForConsole(res: ExecResult): { result: ExecResult; truncated: boolean } {
+  const out = truncateUtf8(res.stdout, CONSOLE_EXEC_MAX_BYTES);
+  const err = truncateUtf8(res.stderr, CONSOLE_EXEC_MAX_BYTES);
+  const truncated = out.truncated || err.truncated;
+  if (!truncated) return { result: res, truncated: false };
+  return {
+    result: {
+      ...res,
+      stdout: out.truncated ? `${out.text}\n...[stdout truncated: kept ${out.keptBytes}/${out.originalBytes} bytes]` : res.stdout,
+      stderr: err.truncated ? `${err.text}\n...[stderr truncated: kept ${err.keptBytes}/${err.originalBytes} bytes]` : res.stderr,
+    },
+    truncated: true,
+  };
+}
+
+function capClusterResultsForConsole(results: ClusterResult[]): { results: ClusterResult[]; truncated: boolean } {
+  let remainingTotal = CONSOLE_CLUSTER_TOTAL_MAX_BYTES;
+  let anyTruncated = false;
+  const capped = results.map((r) => {
+    let hostBudget = Math.min(CONSOLE_CLUSTER_HOST_MAX_BYTES, remainingTotal);
+    let stdout = r.stdout;
+    let stderr = r.stderr;
+
+    if (stdout) {
+      const out = truncateUtf8(stdout, hostBudget);
+      hostBudget = Math.max(0, hostBudget - out.keptBytes);
+      remainingTotal = Math.max(0, remainingTotal - out.keptBytes);
+      if (out.truncated) {
+        anyTruncated = true;
+        stdout = `${out.text}\n...[truncated ${out.keptBytes}/${out.originalBytes} bytes]`;
+      }
+    }
+    if (stderr) {
+      const errBudget = Math.min(Math.max(hostBudget, Math.min(4096, remainingTotal)), remainingTotal);
+      const err = truncateUtf8(stderr, errBudget);
+      remainingTotal = Math.max(0, remainingTotal - err.keptBytes);
+      if (err.truncated) {
+        anyTruncated = true;
+        stderr = `${err.text}\n...[truncated ${err.keptBytes}/${err.originalBytes} bytes]`;
+      }
+    }
+    return {
+      ...r,
+      ...(stdout !== undefined ? { stdout } : {}),
+      ...(stderr !== undefined ? { stderr } : {}),
+    };
+  });
+  return { results: capped, truncated: anyTruncated };
 }
 
 function errApp(err: unknown) {
   if (err instanceof SshToolError) {
-    const payload = {
-      ok: false,
-      code: err.code,
-      error: err.message,
+    return createAppErr(err.code, err.message, {
       ...(err.details ? { details: err.details } : {}),
       ...(err.details?.challengeId ? { challengeId: err.details.challengeId } : {}),
       ...(err.details?.reason ? { reason: err.details.reason } : {}),
-    };
-    return {
-      isError: true,
-      content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
-      structuredContent: payload,
-    };
+    });
   }
   const msg = err instanceof Error ? err.message : String(err);
-  const payload = { ok: false, code: 'SSH_ERROR', error: msg };
-  return {
-    isError: true,
-    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
-    structuredContent: payload,
-  };
+  return createAppErr('SSH_ERROR', msg);
 }
 
 function buildFullPanelState(
@@ -786,6 +830,11 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             (parsed.payload ?? {}) as unknown as HostPayload,
           );
           if (connectionChanged) service.dropAliasAndDependents(alias);
+          const revoked = service.enforceGrantRevocations(activeProject);
+          const revokeDetail =
+            revoked.stoppedTunnels > 0 || revoked.closedTerminals > 0
+              ? `; revoked ${revoked.stoppedTunnels} tunnel(s), ${revoked.closedTerminals} terminal(s)`
+              : '';
           service.store.audit.record({
             actor: 'console',
             projectKey: activeProject,
@@ -793,9 +842,9 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             alias,
             dangerLevel: 'none',
             outcome: 'ok',
-            detail: connectionChanged ? 'connection config updated (pool recycled)' : 'metadata updated',
+            detail: (connectionChanged ? 'connection config updated (pool recycled)' : 'metadata updated') + revokeDetail,
           });
-          return okApp({ host: service.store.hosts.panelSummarize(entry), connectionChanged });
+          return okApp({ host: service.store.hosts.panelSummarize(entry), connectionChanged, revoked });
         }
         if (parsed.op === 'delete') {
           const alias = parsed.alias ?? '';
@@ -987,7 +1036,9 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
           return okApp({ submitted: ok });
         }
         if (parsed.op === 'snapshot') {
-          const text = service.engine.terminals.getScrollbackText(parsed.session_id ?? '');
+          const sid = parsed.session_id ?? '';
+          service.assertTerminalGrant(sid, 'rw', fallbackProject);
+          const text = service.engine.terminals.getScrollbackText(sid);
           return okApp({ text });
         }
 
@@ -1063,7 +1114,10 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             projectKey: activeProject,
             actor: 'console',
           });
-          return okApp({ bytes: res.bytes, content_base64: res.data.toString('base64') });
+          return okAppSummary(
+            { bytes: res.bytes, content_base64: res.data.toString('base64') },
+            { op: 'download_base64', alias: parsed.alias, remotePath: parsed.remote_path ?? '', bytes: res.bytes },
+          );
         }
       }
 
@@ -1103,10 +1157,18 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             challengeId: parsed.challenge_id,
             signal,
           });
-          return okApp(res);
+          const { result, truncated } = capExecResultForConsole(res);
+          return okAppSummary(result, {
+            op: 'exec_single',
+            alias: parsed.alias ?? '',
+            success: result.success,
+            exitCode: result.exitCode,
+            durationMs: result.durationMs,
+            truncated,
+          });
         }
         if (parsed.op === 'run') {
-          const results = await service.cluster({
+          const rawResults = await service.cluster({
             command: parsed.command,
             aliases: parsed.aliases,
             environment: parsed.environment,
@@ -1118,7 +1180,12 @@ export function createSshToolServer(dataDir?: string): { server: Server; service
             challengeId: parsed.challenge_id,
             signal,
           });
-          return okApp({ results });
+          const { results, truncated } = capClusterResultsForConsole(rawResults);
+          const succeeded = results.filter((r) => r.ok).length;
+          return okAppSummary(
+            { results, truncated },
+            { op: 'run', total: results.length, succeeded, failed: results.length - succeeded, truncated },
+          );
         }
       }
 

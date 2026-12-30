@@ -90,12 +90,21 @@ export const ClusterPanel: React.FC<Props> = ({
 
   const handleAttachSummary = async () => {
     if (results.length === 0) return;
-    const text = results
-      .map(
-        (r) =>
-          `## ${r.alias} (${r.ok ? 'OK' : 'FAILED'}, exit=${r.exitCode ?? 'null'})\n${r.stdout ?? ''}${r.stderr ? '\nSTDERR:\n' + r.stderr : ''}${r.error ? '\nERROR: ' + r.error : ''}`,
-      )
+    const MAX_HOST_STDOUT_CHARS = 4_000;
+    const MAX_HOST_STDERR_CHARS = 1_500;
+    const MAX_TOTAL_CHARS = 32_000;
+    const capChars = (s: string, max: number): string =>
+      s.length > max ? `${s.slice(0, max)}\n...[truncated ${s.length - max} chars]` : s;
+
+    const raw = results
+      .map((r) => {
+        const out = r.stdout ? capChars(r.stdout, MAX_HOST_STDOUT_CHARS) : '';
+        const err = r.stderr ? `\nSTDERR:\n${capChars(r.stderr, MAX_HOST_STDERR_CHARS)}` : '';
+        const errLine = r.error ? `\nERROR: ${r.error}` : '';
+        return `## ${r.alias} (${r.ok ? 'OK' : 'FAILED'}, exit=${r.exitCode ?? 'null'})\n${out}${err}${errLine}`;
+      })
       .join('\n\n');
+    const text = capChars(raw, MAX_TOTAL_CHARS);
     const status = await bridge.attachContext(`Cluster: ${command.slice(0, 40)}`, text, {
       id: `cluster:${command.slice(0, 40)}`,
     });

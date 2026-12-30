@@ -57,17 +57,32 @@ const CRITICAL_REMOTE_UPLOAD_FILES = new Set([
   '/etc/crontab',
   '/etc/passwd',
   '/etc/shadow',
+  '/etc/ld.so.preload',
 ]);
+
+const CRITICAL_REMOTE_UPLOAD_PREFIXES = [
+  '/etc/sudoers.d/',
+  '/etc/ssh/sshd_config.d/',
+  '/etc/cron.d/',
+  '/etc/systemd/system/',
+  '/etc/pam.d/',
+  '/etc/profile.d/',
+];
 
 export function getCriticalRemoteUploadReason(remotePath: string, recursive = false): string | undefined {
   const normalized = normalizeAbsoluteRemotePath(remotePath);
   if (CRITICAL_REMOTE_UPLOAD_FILES.has(normalized)) {
     return `Uploading to critical remote system/auth file '${normalized}'`;
   }
-  if (normalized.startsWith('/etc/sudoers.d/') || normalized.startsWith('/etc/ssh/sshd_config.d/')) {
-    return `Uploading to critical remote privilege/SSH config path '${normalized}'`;
+  if (CRITICAL_REMOTE_UPLOAD_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
+    return `Uploading to critical remote privilege/system config path '${normalized}'`;
   }
-  if (normalized === '/.ssh/authorized_keys' || normalized.endsWith('/.ssh/authorized_keys')) {
+  if (
+    normalized === '/.ssh/authorized_keys' ||
+    normalized.endsWith('/.ssh/authorized_keys') ||
+    normalized === '/.ssh/authorized_keys2' ||
+    normalized.endsWith('/.ssh/authorized_keys2')
+  ) {
     return `Uploading to remote SSH authorized_keys file '${normalized}'`;
   }
   if (
@@ -77,6 +92,11 @@ export function getCriticalRemoteUploadReason(remotePath: string, recursive = fa
       normalized === '/etc/ssh' ||
       normalized === '/etc/sudoers.d' ||
       normalized === '/etc/ssh/sshd_config.d' ||
+      normalized === '/etc/cron.d' ||
+      normalized === '/etc/systemd' ||
+      normalized === '/etc/systemd/system' ||
+      normalized === '/etc/pam.d' ||
+      normalized === '/etc/profile.d' ||
       normalized === '/.ssh' ||
       normalized.endsWith('/.ssh'))
   ) {
@@ -436,13 +456,18 @@ export async function upload(
       const stat = statSync(local);
       const ensuredDirs = new Set<string>();
       let files: string[];
+      let existedBefore = true;
       if (stat.isDirectory()) {
         if (!recursive) throw new Error(`'${localPath}' is a directory — enable recursive upload`);
         files = walkLocalDir(local, guard);
         await ensureRemoteDir(sftp, normalizedRemote, ensuredDirs);
       } else {
+        if (!stat.isFile()) {
+          throw new Error(`'${localPath}' is not a regular file`);
+        }
         files = [''];
         await ensureRemoteDir(sftp, posix.dirname(normalizedRemote), ensuredDirs);
+        existedBefore = await statRemote(sftp, normalizedRemote);
       }
       let bytes = 0;
       const baseRemote = normalizedRemote.replace(/\/$/, '');
@@ -459,7 +484,29 @@ export async function upload(
         const remoteRel = rel.split(/[\\/]/).join('/');
         const dst = rel === '' ? normalizedRemote : `${baseRemote}/${remoteRel}`;
         if (rel !== '') await ensureRemoteDir(sftp, posix.dirname(dst), ensuredDirs);
-        await fastTransfer(sftp, 'put', src, dst, engine.opts.sftpConcurrency, onProgress);
+        try {
+          await fastTransfer(sftp, 'put', src, dst, engine.opts.sftpConcurrency, onProgress);
+        } catch (err) {
+          if (rel === '' && !existedBefore) {
+            await new Promise<void>((resolve) => {
+              let settled = false;
+              const done = (): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+              };
+              const timer = setTimeout(done, 2_000);
+              timer.unref?.();
+              try {
+                sftp.unlink(dst, done);
+              } catch {
+                done();
+              }
+            });
+          }
+          throw err;
+        }
         try {
           bytes += statSync(src).size;
         } catch {

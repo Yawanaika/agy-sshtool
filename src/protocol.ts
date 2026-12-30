@@ -215,6 +215,8 @@ export interface RemoteDirEntry {
 export interface TestResult {
   ok: boolean;
   latencyMs?: number;
+  hostKeyType?: string;
+  hostKeyFingerprint?: string;
   error?: string;
 }
 

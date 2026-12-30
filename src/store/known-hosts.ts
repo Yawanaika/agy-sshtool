@@ -45,9 +45,21 @@ export interface HostKeyVerifyResult {
   error?: string;
 }
 
+function normalizeHostName(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
 export function canonicalHostPort(host: string, port: number): string {
-  const cleanHost = host.trim().toLowerCase();
-  return `${cleanHost}:${port}`;
+  const cleanHost = normalizeHostName(host);
+  return cleanHost.includes(':') ? `[${cleanHost}]:${port}` : `${cleanHost}:${port}`;
+}
+
+function legacyHostPort(host: string, port: number): string {
+  return `${normalizeHostName(host)}:${port}`;
 }
 
 export function computeKeyFingerprint(keyBlob: Buffer): string {
@@ -92,7 +104,7 @@ function hostMatchesPattern(pattern: string, candidates: string[]): boolean {
 }
 
 function hostMatchesPatternList(patterns: string[], host: string, port: number): boolean {
-  const lower = host.trim().toLowerCase();
+  const lower = normalizeHostName(host);
   const candidates = port === 22 ? [lower, `[${lower}]:22`] : [`[${lower}]:${port}`];
   let matchedPositive = false;
   for (const raw of patterns) {
@@ -216,17 +228,47 @@ export class KnownHostsStore {
 
   get(host: string, port: number): KnownHostRecord | undefined {
     const data = this.load();
-    return data.entries[canonicalHostPort(host, port)];
+    const key = canonicalHostPort(host, port);
+    if (key in data.entries) return data.entries[key];
+    const legacy = legacyHostPort(host, port);
+    return legacy !== key ? data.entries[legacy] : undefined;
+  }
+
+  knownAlgorithmsFor(host: string, port: number): string[] {
+    const algos: string[] = [];
+    const seen = new Set<string>();
+    const add = (keyType: string | undefined): void => {
+      if (!keyType || keyType === 'unknown' || seen.has(keyType)) return;
+      seen.add(keyType);
+      algos.push(keyType);
+    };
+
+    if (this.systemKnownHostsPath !== null) {
+      const systemEntries = parseSystemKnownHostsFile(this.systemKnownHostsPath).filter(
+        (e) => !e.marker && hostMatchesPatternList(e.patterns, host, port),
+      );
+      for (const e of systemEntries) {
+        add(e.keyType);
+      }
+    }
+
+    const localRecord = this.get(host, port);
+    if (localRecord) {
+      add(localRecord.keyType);
+    }
+
+    return algos;
   }
 
   trust(host: string, port: number, keyType: string, fingerprint: string, source: 'tofu' | 'manual' = 'manual'): KnownHostRecord {
     const data = this.load();
     const key = canonicalHostPort(host, port);
+    const legacy = legacyHostPort(host, port);
     const now = Date.now();
-    const existing = data.entries[key];
+    const existing = data.entries[key] ?? (legacy !== key ? data.entries[legacy] : undefined);
     const record: KnownHostRecord = {
       hostPort: key,
-      host: host.trim().toLowerCase(),
+      host: normalizeHostName(host),
       port,
       keyType,
       fingerprint,
@@ -235,21 +277,48 @@ export class KnownHostsStore {
       source,
     };
     data.entries[key] = record;
+    if (legacy !== key && legacy in data.entries) {
+      delete data.entries[legacy];
+    }
     this.save(data);
     return record;
   }
 
   remove(host: string, port: number): boolean {
-    return this.removeByHostPort(canonicalHostPort(host, port));
+    const data = this.load();
+    const key = canonicalHostPort(host, port);
+    const legacy = legacyHostPort(host, port);
+    let removed = false;
+    if (key in data.entries) {
+      delete data.entries[key];
+      removed = true;
+    }
+    if (legacy !== key && legacy in data.entries) {
+      delete data.entries[legacy];
+      removed = true;
+    }
+    if (removed) this.save(data);
+    return removed;
   }
 
   removeByHostPort(hostPort: string): boolean {
     const data = this.load();
     const key = hostPort.trim().toLowerCase();
-    if (!(key in data.entries)) return false;
-    delete data.entries[key];
-    this.save(data);
-    return true;
+    let removed = false;
+    if (key in data.entries) {
+      delete data.entries[key];
+      removed = true;
+    }
+    const bracketedMatch = /^\[(.+)\]:(\d+)$/.exec(key);
+    if (bracketedMatch) {
+      const legacy = `${bracketedMatch[1]}:${bracketedMatch[2]}`;
+      if (legacy in data.entries) {
+        delete data.entries[legacy];
+        removed = true;
+      }
+    }
+    if (removed) this.save(data);
+    return removed;
   }
 
   verify(
@@ -294,7 +363,8 @@ export class KnownHostsStore {
     const matchedSystem = activeSystemEntries.find((e) => e.fingerprint === fingerprint);
 
     const localData = this.load();
-    const localRecord = localData.entries[hostPort];
+    const legacy = legacyHostPort(host, port);
+    const localRecord = localData.entries[hostPort] ?? (legacy !== hostPort ? localData.entries[legacy] : undefined);
 
     // If ~/.ssh/known_hosts has entries for this host:port and NONE match the presented key -> MITM conflict!
     if (activeSystemEntries.length > 0 && !matchedSystem) {

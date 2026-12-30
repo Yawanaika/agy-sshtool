@@ -6,7 +6,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import type { Duplex } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { Client, type ConnectConfig } from 'ssh2';
+import { truncateUtf8 } from 'agy-plugin-kit/mcp';
+import { Client, type ConnectConfig, type ServerHostKeyAlgorithm } from 'ssh2';
 import type { ExecResult, SshHostAuth, SshHostEntry } from '../protocol.js';
 import {
   expandHome,
@@ -52,6 +53,7 @@ export interface PoolRecord {
   pinned: boolean;
   broken: boolean;
   inFlight: number;
+  hostKey?: { fingerprint: string; keyType: string };
 }
 
 export interface PoolEngine {
@@ -77,6 +79,48 @@ export interface BuildConnectContext {
   store?: HostStore;
   knownHosts?: KnownHostsStore;
   onHostVerifyError?: (message: string) => void;
+  onHostVerified?: (info: { fingerprint: string; keyType: string }) => void;
+}
+
+const DEFAULT_SERVER_HOST_KEY_ALGORITHMS: readonly ServerHostKeyAlgorithm[] = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'rsa-sha2-512',
+  'rsa-sha2-256',
+  'ssh-rsa',
+];
+
+const SUPPORTED_SERVER_HOST_KEY_SET = new Set<string>([
+  ...DEFAULT_SERVER_HOST_KEY_ALGORITHMS,
+  'ssh-dss',
+]);
+
+function expandKnownHostKeyAlgorithms(knownTypes: readonly string[]): ServerHostKeyAlgorithm[] {
+  const ordered: ServerHostKeyAlgorithm[] = [];
+  const seen = new Set<string>();
+  const push = (algo: ServerHostKeyAlgorithm): void => {
+    if (seen.has(algo)) return;
+    seen.add(algo);
+    ordered.push(algo);
+  };
+
+  for (const kt of knownTypes) {
+    if (kt === 'ssh-rsa') {
+      push('rsa-sha2-512');
+      push('rsa-sha2-256');
+      push('ssh-rsa');
+    } else if (SUPPORTED_SERVER_HOST_KEY_SET.has(kt)) {
+      push(kt as ServerHostKeyAlgorithm);
+    }
+  }
+
+  if (ordered.length === 0) return [];
+  for (const def of DEFAULT_SERVER_HOST_KEY_ALGORITHMS) {
+    push(def);
+  }
+  return ordered;
 }
 
 export function buildConnectConfig(
@@ -100,6 +144,10 @@ export function buildConnectConfig(
   // SSH Host Key verification (TOFU / strict / off) against ~/.ssh/known_hosts + local known-hosts.json
   const policy = normalizeHostKeyPolicy(entry.hostKeyPolicy);
   if (ctx?.knownHosts && policy !== 'off') {
+    const preferredAlgos = expandKnownHostKeyAlgorithms(ctx.knownHosts.knownAlgorithmsFor(entry.host, entry.port));
+    if (preferredAlgos.length > 0) {
+      config.algorithms = { ...config.algorithms, serverHostKey: preferredAlgos };
+    }
     config.hostVerifier = (key: Buffer | string) => {
       const keyBuf = Buffer.isBuffer(key) ? key : Buffer.from(key, 'binary');
       const check = ctx.knownHosts!.verify(entry.host, entry.port, keyBuf, policy);
@@ -107,6 +155,7 @@ export function buildConnectConfig(
         ctx.onHostVerifyError?.(check.error ?? `SSH host key verification failed for ${entry.host}:${entry.port}`);
         return false;
       }
+      ctx.onHostVerified?.({ fingerprint: check.fingerprint, keyType: check.keyType });
       return true;
     };
   }
@@ -257,21 +306,6 @@ export function connectClient(
   });
 }
 
-function sliceUtf8ToBytes(text: string, maxBytes: number): string {
-  if (maxBytes <= 0 || text === '') return '';
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let bytes = 0;
-  let end = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0)!;
-    const charBytes = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
-    if (bytes + charBytes > maxBytes) break;
-    bytes += charBytes;
-    end += char.length;
-  }
-  return text.slice(0, end);
-}
-
 function appendDecodedOutput(
   target: { text: string; truncated: boolean; bytes?: number },
   decoded: string,
@@ -281,7 +315,7 @@ function appendDecodedOutput(
   const usedBytes = target.bytes ?? Buffer.byteLength(target.text, 'utf8');
   const decodedBytes = Buffer.byteLength(decoded, 'utf8');
   if (usedBytes + decodedBytes > maxBytes) {
-    const cut = sliceUtf8ToBytes(decoded, maxBytes - usedBytes);
+    const cut = truncateUtf8(decoded, maxBytes - usedBytes).text;
     target.text += cut + '…[output truncated]';
     target.bytes = maxBytes;
     target.truncated = true;
@@ -370,16 +404,68 @@ export function resolveHop(engine: PoolEngine, entry: SshHostEntry, spec: string
   };
 }
 
+const MAX_JUMP_HOPS = 16;
+
+/**
+ * Flatten transitive configured hop `proxyJump` chains (depth-first, outermost jump first)
+ * while detecting cycles and bounding total hop depth.
+ */
+export function resolveJumpChain(
+  engine: PoolEngine,
+  entry: SshHostEntry,
+): Array<{ spec: string; hop: SshHostEntry }> {
+  const flat: Array<{ spec: string; hop: SshHostEntry }> = [];
+  const visiting = new Set<string>([entry.alias]);
+
+  const expand = (owner: SshHostEntry, specs: readonly string[]): void => {
+    for (const spec of specs) {
+      const configured = engine.store.find(spec);
+      if (configured !== undefined) {
+        if (visiting.has(configured.alias)) {
+          throw new Error(`proxyJump cycle detected involving '${configured.alias}'`);
+        }
+        if (configured.proxyJump.length > 0 && configured.proxyCommand !== undefined) {
+          throw new Error(
+            `entry '${configured.alias}' declares both proxyCommand and proxyJump — pick one transport per host`,
+          );
+        }
+        visiting.add(configured.alias);
+        if (configured.proxyJump.length > 0) {
+          expand(configured, configured.proxyJump);
+        }
+        visiting.delete(configured.alias);
+        if (flat.length >= MAX_JUMP_HOPS) {
+          throw new Error(`proxyJump chain exceeds maximum depth of ${MAX_JUMP_HOPS} hops`);
+        }
+        flat.push({ spec, hop: configured });
+      } else {
+        if (flat.length >= MAX_JUMP_HOPS) {
+          throw new Error(`proxyJump chain exceeds maximum depth of ${MAX_JUMP_HOPS} hops`);
+        }
+        flat.push({ spec, hop: resolveHop(engine, owner, spec) });
+      }
+    }
+  };
+
+  expand(entry, entry.proxyJump);
+  return flat;
+}
+
 export async function connectChain(
   engine: PoolEngine,
   entry: SshHostEntry,
   onKeyboardInteractive?: KeyboardInteractiveHandler,
-): Promise<{ client: Client; hops: Client[]; transports: Duplex[] }> {
+): Promise<{
+  client: Client;
+  hops: Client[];
+  transports: Duplex[];
+  hostKey?: { fingerprint: string; keyType: string };
+}> {
   const hops: Client[] = [];
-  const chain = entry.proxyJump;
-  if (chain.length > 0 && entry.proxyCommand !== undefined) {
+  if (entry.proxyJump.length > 0 && entry.proxyCommand !== undefined) {
     throw new Error(`entry '${entry.alias}' declares both proxyCommand and proxyJump — pick one transport per host`);
   }
+  const flatChain = entry.proxyJump.length > 0 ? resolveJumpChain(engine, entry) : [];
 
   const transports: Duplex[] = [];
   const startTransport = (owner: SshHostEntry): ConnectConfig['sock'] => {
@@ -390,9 +476,8 @@ export async function connectChain(
 
   let sock: ConnectConfig['sock'] = entry.proxyCommand !== undefined ? startTransport(entry) : undefined;
   try {
-    for (let index = 0; index < chain.length; index += 1) {
-      const spec = chain[index]!;
-      const hop = resolveHop(engine, entry, spec);
+    for (let index = 0; index < flatChain.length; index += 1) {
+      const { spec, hop } = flatChain[index]!;
       if (index > 0 && hop.proxyCommand !== undefined) {
         throw new Error(`proxyJump hop '${spec}' declares a proxyCommand, which is only supported on the first hop`);
       }
@@ -419,7 +504,7 @@ export async function connectChain(
         );
       }
       hops.push(hopClient);
-      const next = index + 1 < chain.length ? resolveHop(engine, entry, chain[index + 1]!) : undefined;
+      const next = index + 1 < flatChain.length ? flatChain[index + 1]!.hop : undefined;
       const nextHost = next !== undefined ? next.host : entry.host;
       const nextPort = next !== undefined ? next.port : entry.port;
       sock = await new Promise<ConnectConfig['sock']>((resolve, reject) => {
@@ -491,6 +576,7 @@ export async function connectChain(
 
   let target: Client | undefined;
   let targetVerifyError: string | undefined;
+  let targetHostKey: { fingerprint: string; keyType: string } | undefined;
   try {
     target = await connectClient(
       buildConnectConfig(entry, sock, engine.opts, {
@@ -499,11 +585,14 @@ export async function connectChain(
         onHostVerifyError: (msg) => {
           targetVerifyError = msg;
         },
+        onHostVerified: (info) => {
+          targetHostKey = info;
+        },
       }),
       onKeyboardInteractive,
       () => targetVerifyError,
     );
-    return { client: target, hops, transports };
+    return { client: target, hops, transports, ...(targetHostKey ? { hostKey: targetHostKey } : {}) };
   } catch (error) {
     for (const c of hops) c.end();
     for (const s of transports) {
@@ -572,8 +661,17 @@ async function doAcquire(engine: PoolEngine, alias: string): Promise<PoolRecord>
   const gen = state.generations.get(alias) ?? 0;
   const entry = engine.store.find(alias);
   if (entry === undefined) throw new Error(`alias '${alias}' not found — add it first`);
-  const { client, hops, transports } = await connectChain(engine, entry);
-  const record: PoolRecord = { client, hops, transports, idleAt: Date.now(), pinned: false, broken: false, inFlight: 0 };
+  const { client, hops, transports, hostKey } = await connectChain(engine, entry);
+  const record: PoolRecord = {
+    client,
+    hops,
+    transports,
+    idleAt: Date.now(),
+    pinned: false,
+    broken: false,
+    inFlight: 0,
+    ...(hostKey ? { hostKey } : {}),
+  };
   if (state.disposed || (state.generations.get(alias) ?? 0) !== gen) {
     endRecordChain(record);
     throw new Error(
@@ -715,8 +813,12 @@ export async function withClient<T>(
         disposeRecord(engine, alias, record);
       }
       // Only retry once when a stale reused connection failed BEFORE opening the remote channel.
-      // Never auto-retry commands/transfers that are already in-flight (prevents non-idempotent re-runs).
+      // Never auto-retry commands/transfers that are already in-flight (prevents non-idempotent re-runs),
+      // and never dispose a healthy pooled record that has pinned tunnels or other concurrent ops in-flight.
       if (started || !wasReused || attempt >= maxAttempts) {
+        throw error;
+      }
+      if (!record.broken && (record.pinned || record.inFlight > 1)) {
         throw error;
       }
       disposeRecord(engine, alias, record);

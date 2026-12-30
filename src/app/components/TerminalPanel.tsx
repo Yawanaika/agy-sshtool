@@ -67,6 +67,8 @@ export const TerminalPanel: React.FC<Props> = ({
   const isVisibleRef = useRef<boolean>(isVisible);
   const fontFamilyRef = useRef<string>(fontFamily);
   const themeRef = useRef<'light' | 'dark'>(theme);
+  const langRef = useRef<Lang>(lang);
+  const onNotifyRef = useRef(onNotify);
   const lastSeqRef = useRef<number>(0);
   const seenAuthSeqRef = useRef<number>(0);
   const handledAuthSeqRef = useRef<number>(0);
@@ -85,6 +87,8 @@ export const TerminalPanel: React.FC<Props> = ({
   isVisibleRef.current = isVisible;
   fontFamilyRef.current = fontFamily;
   themeRef.current = theme;
+  langRef.current = lang;
+  onNotifyRef.current = onNotify;
 
   // Initialize KBI answers cleanly in an effect (including multi-step KBI with same prompt count)
   useEffect(() => {
@@ -157,7 +161,25 @@ export const TerminalPanel: React.FC<Props> = ({
         const payload = queue.buf;
         queue.buf = '';
         if (!sid || sid !== activeIdRef.current) break;
-        await bridge.callTool('app_terminal', { op: 'write', session_id: sid, data: payload });
+        const res = await bridge.callTool<{ written?: boolean }>('app_terminal', {
+          op: 'write',
+          session_id: sid,
+          data: payload,
+        });
+        if (!res.ok) {
+          const errMsg = res.error ?? 'Failed to write to terminal session';
+          queue.buf = '';
+          if (sid === activeIdRef.current) {
+            xtermRef.current?.writeln(`\r\n\x1b[31m[Write error: ${errMsg}]\x1b[0m`);
+            onNotifyRef.current(errMsg, 'error');
+            if (res.code === 'UNAUTHORIZED_PROJECT' || res.code === 'READ_ONLY' || res.code === 'NOT_FOUND') {
+              setSessions((prev) =>
+                prev.map((s) => (s.sessionId === sid ? { ...s, state: 'exited', exitError: errMsg } : s)),
+              );
+            }
+          }
+          break;
+        }
       }
     } finally {
       queue.flushing = false;
@@ -384,6 +406,13 @@ export const TerminalPanel: React.FC<Props> = ({
 
     const applyPollResult = (res: TerminalPollResult) => {
       if (cancelled) return;
+      if (res.truncated) {
+        const notice =
+          langRef.current === 'zh'
+            ? '[提示: 部分终端输出因缓冲区上限已被截断]'
+            : '[Notice: Some terminal output was truncated due to scrollback buffer limit]';
+        xtermRef.current?.writeln(`\r\n\x1b[33m${notice}\x1b[0m`);
+      }
       for (const ch of res.chunks) {
         xtermRef.current?.write(ch.data);
       }
@@ -450,7 +479,12 @@ export const TerminalPanel: React.FC<Props> = ({
       });
       if (cancelled) return;
       if (!attached.ok || !attached.data) {
-        xtermRef.current?.writeln(`\r\n\x1b[31m[${attached.error ?? 'Session ended'}]\x1b[0m`);
+        const errMsg = attached.error ?? 'Session ended';
+        xtermRef.current?.writeln(`\r\n\x1b[31m[${errMsg}]\x1b[0m`);
+        setSessions((prev) =>
+          prev.map((s) => (s.sessionId === activeId ? { ...s, state: 'exited', exitError: errMsg } : s)),
+        );
+        onNotifyRef.current(errMsg, 'error');
         return;
       }
       wasReady = attached.data.state === 'ready';
@@ -471,8 +505,18 @@ export const TerminalPanel: React.FC<Props> = ({
         });
         if (cancelled) break;
         if (!poll.ok || !poll.data) {
+          const errMsg = poll.error ?? 'Terminal session disconnected';
+          const isFatal =
+            poll.code === 'UNAUTHORIZED_PROJECT' || poll.code === 'READ_ONLY' || poll.code === 'NOT_FOUND';
           consecutiveErrors += 1;
-          if (consecutiveErrors >= 3) break;
+          if (isFatal || consecutiveErrors >= 3) {
+            xtermRef.current?.writeln(`\r\n\x1b[31m[Disconnected: ${errMsg}]\x1b[0m`);
+            setSessions((prev) =>
+              prev.map((s) => (s.sessionId === activeId ? { ...s, state: 'exited', exitError: errMsg } : s)),
+            );
+            onNotifyRef.current(errMsg, 'error');
+            break;
+          }
           await new Promise((r) => setTimeout(r, 300));
           continue;
         }

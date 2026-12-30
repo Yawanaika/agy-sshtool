@@ -18,9 +18,11 @@ export const AuditPanel: React.FC<Props> = ({ lang, initialAlias, isVisible }) =
   const [query, setQuery] = useState(initialAlias ?? '');
   const [loading, setLoading] = useState(false);
   const prevInitialAliasRef = useRef<string | undefined>(initialAlias);
+  const loadSeqRef = useRef<number>(0);
 
   const load = async (overrideQuery?: string) => {
     const effectiveQuery = (overrideQuery !== undefined ? overrideQuery : query).trim();
+    const reqSeq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res = await bridge.callTool<{ entries: AuditEntry[] }>('app_grants', {
@@ -30,9 +32,10 @@ export const AuditPanel: React.FC<Props> = ({ lang, initialAlias, isVisible }) =
         danger_level: dangerLevel || undefined,
         query: effectiveQuery || undefined,
       });
+      if (reqSeq !== loadSeqRef.current) return;
       if (res.ok && res.data?.entries) setEntries(res.data.entries);
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) setLoading(false);
     }
   };
 

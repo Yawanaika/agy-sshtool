@@ -7,7 +7,7 @@
  * - Rotating, secret-redacting audit log for every agent & console operation
  * - Connection pool (with TOFU/strict host-key verification), PTY sessions, SFTP, port-forward tunnels, and cluster execution
  */
-import { truncateUtf8 } from 'agy-plugin-kit/mcp';
+import { PluginError, truncateUtf8 } from 'agy-plugin-kit/mcp';
 import {
   assertSafeLocalDownloadPath,
   assertSafeLocalUploadPath,
@@ -33,6 +33,7 @@ import type {
   TestResult,
   TunnelInfo,
 } from './protocol.js';
+import type { AuditInput } from './store/audit.js';
 import { GLOBAL_PROJECT_KEY, normalizeProjectKey, SshToolStore } from './store/index.js';
 
 export const MODEL_EXEC_MAX_BYTES = 24 * 1024;
@@ -48,15 +49,12 @@ export type SshErrorCode =
   | 'INVALID_ARGS'
   | 'SSH_ERROR';
 
-export class SshToolError extends Error {
-  readonly code: SshErrorCode;
-  readonly details?: Record<string, unknown>;
+export class SshToolError extends PluginError {
+  declare readonly code: SshErrorCode;
 
   constructor(code: SshErrorCode, message: string, details?: Record<string, unknown>) {
-    super(message);
+    super(code, message, details);
     this.name = 'SshToolError';
-    this.code = code;
-    this.details = details;
   }
 }
 
@@ -156,6 +154,32 @@ export class SshToolService {
     this.challenges = new ChallengeStore();
   }
 
+  private collectHostSecrets(aliasOrAliases?: string | readonly string[]): string[] | undefined {
+    if (!aliasOrAliases) return undefined;
+    const rawList = typeof aliasOrAliases === 'string' ? aliasOrAliases.split(',') : aliasOrAliases;
+    const secrets = new Set<string>();
+    for (const raw of rawList) {
+      const alias = raw.trim();
+      if (!alias) continue;
+      const entry = this.store.hosts.find(alias);
+      if (!entry) continue;
+      let auth = entry.auth;
+      try {
+        auth = this.store.hosts.resolveEffectiveAuth(entry);
+      } catch {
+        /* fallback to direct entry auth if managed key was removed */
+      }
+      if (auth.password && auth.password.length >= 4) secrets.add(auth.password);
+      if (auth.passphrase && auth.passphrase.length >= 4) secrets.add(auth.passphrase);
+    }
+    return secrets.size > 0 ? [...secrets] : undefined;
+  }
+
+  private recordAudit(input: AuditInput, extraAliases?: readonly string[]): void {
+    const aliases = extraAliases ?? (input.alias ? input.alias.split(',') : undefined);
+    this.store.audit.record(input, this.collectHostSecrets(aliases));
+  }
+
   private dropSingleAlias(alias: string): void {
     for (const [id, tun] of this.engine.tunnels) {
       if (tun.alias === alias) this.tunnelProjects.delete(id);
@@ -215,7 +239,7 @@ export class SshToolService {
         this.engine.stopTunnel(id);
         this.tunnelProjects.delete(id);
         stoppedTunnels += 1;
-        this.store.audit.record({
+        this.recordAudit({
           actor: 'console',
           projectKey: ownerProject,
           action: 'tunnel_revoked',
@@ -244,7 +268,7 @@ export class SshToolService {
         this.engine.terminals.close(sess.sessionId);
         this.terminalProjects.delete(sess.sessionId);
         closedTerminals += 1;
-        this.store.audit.record({
+        this.recordAudit({
           actor: 'console',
           projectKey: ownerProject,
           action: 'terminal_revoked',
@@ -320,7 +344,7 @@ export class SshToolService {
         env && /^(prod|production)$/i.test(env.trim())
           ? " Production hosts ('prod') default to denied until explicitly granted."
           : '';
-      this.store.audit.record({
+      this.recordAudit({
         actor,
         projectKey,
         action,
@@ -337,7 +361,7 @@ export class SshToolService {
       );
     }
     if (required === 'rw' && grant === 'ro') {
-      this.store.audit.record({
+      this.recordAudit({
         actor,
         projectKey,
         action,
@@ -373,7 +397,7 @@ export class SshToolService {
       const roCheck = validateReadOnlyCommand(command);
       if (!roCheck.allowed) {
         const dangerLevel: DangerLevel = verdict.level === 'none' ? 'warning' : verdict.level;
-        this.store.audit.record({
+        this.recordAudit({
           actor,
           projectKey,
           action,
@@ -402,7 +426,7 @@ export class SshToolService {
         return 'danger';
       }
       const ch = this.challenges.issue(command, scopeKey);
-      this.store.audit.record({
+      this.recordAudit({
         actor,
         projectKey,
         action,
@@ -467,7 +491,7 @@ export class SshToolService {
     try {
       const result = await this.engine.exec(alias, command, options.timeoutMs, options.signal);
       this.store.uiState.pushRecentCommand(command);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: actionName,
@@ -481,7 +505,7 @@ export class SshToolService {
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: actionName,
@@ -535,7 +559,7 @@ export class SshToolService {
     if (targets.length === 0) {
       if (missingAliases.length > 0) {
         const msg = `Unknown host alias(es): ${missingAliases.join(', ')}`;
-        this.store.audit.record({
+        this.recordAudit({
           actor: options.actor,
           projectKey,
           action: actionName,
@@ -555,7 +579,7 @@ export class SshToolService {
       const roCheck = validateReadOnlyCommand(options.command);
       if (!roCheck.allowed) {
         const verdict = classifyShellCommand(options.command);
-        this.store.audit.record({
+        this.recordAudit({
           actor: options.actor,
           projectKey,
           action: actionName,
@@ -577,7 +601,7 @@ export class SshToolService {
     const grants = targets.map((a) => ({ alias: a, grant: this.effectiveGrant(projectKey, a) }));
     const allowedAliases = new Set(grants.filter((g) => g.grant !== 'none').map((g) => g.alias));
     if (allowedAliases.size === 0) {
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: actionName,
@@ -600,7 +624,7 @@ export class SshToolService {
     );
     if (runnableAliases.size === 0) {
       const verdict = classifyShellCommand(options.command);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: actionName,
@@ -644,7 +668,7 @@ export class SshToolService {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: actionName,
@@ -660,7 +684,7 @@ export class SshToolService {
 
     this.store.uiState.pushRecentCommand(options.command);
     const okCount = results.filter((r) => r.ok).length;
-    this.store.audit.record({
+    this.recordAudit({
       actor: options.actor,
       projectKey,
       action: actionName,
@@ -693,7 +717,7 @@ export class SshToolService {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -716,7 +740,7 @@ export class SshToolService {
           dangerLevel = 'danger';
         } else {
           const ch = this.challenges.issue(challengeTarget, scopeKey);
-          this.store.audit.record({
+          this.recordAudit({
             actor: options.actor,
             projectKey,
             action: 'upload',
@@ -744,7 +768,7 @@ export class SshToolService {
     try {
       const guard = options.actor === 'agent' ? { dataDir: this.store.dataDir } : undefined;
       const res = await this.engine.upload(alias, localPath, normalizedRemote, recursive, undefined, guard);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -758,7 +782,7 @@ export class SshToolService {
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -790,7 +814,7 @@ export class SshToolService {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'download',
@@ -812,7 +836,7 @@ export class SshToolService {
           : undefined;
     try {
       const res = await this.engine.download(alias, remotePath, localPath, undefined, maxBytes);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'download',
@@ -826,7 +850,7 @@ export class SshToolService {
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'download',
@@ -852,7 +876,7 @@ export class SshToolService {
     const started = Date.now();
     try {
       const res = await this.engine.lsDetailed(alias, remotePath, options.maxEntries ?? 0);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'ls',
@@ -866,7 +890,7 @@ export class SshToolService {
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'ls',
@@ -902,7 +926,7 @@ export class SshToolService {
     try {
       const normalized = normalizeAbsoluteRemotePath(remotePath);
       await this.engine.mkdir(alias, normalized);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'sftp_mkdir',
@@ -915,7 +939,7 @@ export class SshToolService {
       return normalized;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'sftp_mkdir',
@@ -943,7 +967,7 @@ export class SshToolService {
     try {
       const normalized = normalizeAbsoluteRemotePath(remotePath);
       await this.engine.removeRemote(alias, normalized, isDir);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'sftp_remove',
@@ -957,7 +981,7 @@ export class SshToolService {
       return normalized;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'sftp_remove',
@@ -986,7 +1010,7 @@ export class SshToolService {
     const maxBase64Chars = Math.ceil((MAX_INLINE_TRANSFER_BYTES * 4) / 3) + 64;
     if (contentBase64.length > maxBase64Chars) {
       const msg = `Inline upload exceeds ${(MAX_INLINE_TRANSFER_BYTES / 1024 / 1024).toFixed(1)} MiB limit; use local path upload instead`;
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -1002,7 +1026,7 @@ export class SshToolService {
     const buf = Buffer.from(contentBase64, 'base64');
     if (buf.length > MAX_INLINE_TRANSFER_BYTES) {
       const msg = `Inline upload exceeds ${(MAX_INLINE_TRANSFER_BYTES / 1024 / 1024).toFixed(1)} MiB limit (${buf.length} bytes)`;
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -1018,7 +1042,7 @@ export class SshToolService {
     const started = Date.now();
     try {
       const res = await this.engine.uploadBuffer(alias, remotePath, buf);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -1032,7 +1056,7 @@ export class SshToolService {
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'upload',
@@ -1058,7 +1082,7 @@ export class SshToolService {
     const started = Date.now();
     try {
       const res = await this.engine.downloadBuffer(alias, remotePath, options.maxBytes ?? MAX_INLINE_TRANSFER_BYTES);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'download',
@@ -1072,7 +1096,7 @@ export class SshToolService {
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'download',
@@ -1099,7 +1123,7 @@ export class SshToolService {
     try {
       const info = await this.engine.terminals.open(alias, cols, rows);
       this.terminalProjects.set(info.sessionId, projectKey);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'terminal_open',
@@ -1111,7 +1135,7 @@ export class SshToolService {
       return info;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: options.actor,
         projectKey,
         action: 'terminal_open',
@@ -1129,7 +1153,7 @@ export class SshToolService {
     const existing = this.engine.terminals.list().find((s) => s.sessionId === sessionId);
     const closed = this.engine.terminals.close(sessionId);
     this.terminalProjects.delete(sessionId);
-    this.store.audit.record({
+    this.recordAudit({
       actor: options.actor,
       projectKey,
       action: 'terminal_close',
@@ -1170,7 +1194,7 @@ export class SshToolService {
         localPort: opts.localPort,
       });
       this.tunnelProjects.set(info.id, projectKey);
-      this.store.audit.record({
+      this.recordAudit({
         actor: opts.actor,
         projectKey,
         action: 'tunnel_start',
@@ -1183,7 +1207,7 @@ export class SshToolService {
       return info;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.store.audit.record({
+      this.recordAudit({
         actor: opts.actor,
         projectKey,
         action: 'tunnel_start',
@@ -1204,7 +1228,7 @@ export class SshToolService {
     }
     const stopped = this.engine.stopTunnel(id);
     this.tunnelProjects.delete(id);
-    this.store.audit.record({
+    this.recordAudit({
       actor,
       projectKey: normProject,
       action: 'tunnel_stop',
@@ -1222,7 +1246,7 @@ export class SshToolService {
     const normProject = normalizeProjectKey(projectKey);
     this.assertGrant(normProject, alias, 'ro', actor, 'test');
     const result = await this.engine.test(alias);
-    this.store.audit.record({
+    this.recordAudit({
       actor,
       projectKey: normProject,
       action: 'test',
@@ -1230,7 +1254,11 @@ export class SshToolService {
       dangerLevel: 'none',
       outcome: result.ok ? 'ok' : 'error',
       durationMs: result.latencyMs,
-      detail: result.ok ? 'connected' : result.error,
+      detail: result.ok
+        ? result.hostKeyFingerprint
+          ? `connected (${result.hostKeyType ?? 'unknown'} ${result.hostKeyFingerprint})`
+          : 'connected'
+        : result.error,
     });
     return result;
   }
@@ -1389,11 +1417,21 @@ export async function handleSshQueryAction(
         throw new SshToolError('INVALID_ARGS', 'action "test" requires "alias".');
       }
       const res = await service.testHost(args.alias, projectKey, 'agent');
+      const keyPart = res.hostKeyFingerprint
+        ? `, hostKey=${res.hostKeyType ?? 'unknown'} ${res.hostKeyFingerprint}`
+        : '';
       return {
         text: res.ok
-          ? `Host '${args.alias}' reachable (${res.latencyMs ?? 0} ms).`
+          ? `Host '${args.alias}' reachable (${res.latencyMs ?? 0} ms${keyPart}).`
           : `Host '${args.alias}' connection failed: ${res.error ?? 'unknown error'}`,
-        summary: { action: 'test', alias: args.alias, ok: res.ok, latencyMs: res.latencyMs },
+        summary: {
+          action: 'test',
+          alias: args.alias,
+          ok: res.ok,
+          latencyMs: res.latencyMs,
+          ...(res.hostKeyType ? { hostKeyType: res.hostKeyType } : {}),
+          ...(res.hostKeyFingerprint ? { hostKeyFingerprint: res.hostKeyFingerprint } : {}),
+        },
       };
     }
     case 'tunnel_list': {
